@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import logging
 import json
@@ -72,6 +73,52 @@ n0s1_token_default_value = None
 wait_default_value = None
 allow_secret_upload_default_value = False
 
+# Report fields owned by the n0s1 backend. On every `analyze` call they are
+# copied from the backend's report into the local report file, which is the
+# client-side source of truth (see n0s1_tasks in the backend report schema).
+_SERVER_OWNED_REPORT_KEYS = ("n0s1_tasks",)
+_SERVER_OWNED_FINDING_KEYS = ("ai_report", "leak_status", "leak_reason")
+_ACTIVE_TASK_STATES = ("queued", "running")
+_MIN_POLL_SECONDS = 5
+
+
+def _merge_server_fields(local_report, remote_report, n0s1_tasks=None):
+    """Return the local report with the backend-owned fields refreshed.
+
+    The local report stays the base, so local-only data is kept. Only the
+    server-owned per-finding fields and top-level keys are taken from the
+    backend; secrets (sensitive_secret) are never copied.
+    """
+    if not isinstance(remote_report, dict):
+        remote_report = {}
+    if not isinstance(local_report, dict) or not local_report:
+        merged = copy.deepcopy(remote_report)
+        for finding in (merged.get("findings") or {}).values() if isinstance(merged.get("findings"), dict) else []:
+            if isinstance(finding, dict):
+                finding.pop("sensitive_secret", None)
+    else:
+        merged = copy.deepcopy(local_report)
+        local_findings = merged.get("findings")
+        remote_findings = remote_report.get("findings")
+        if isinstance(local_findings, dict) and isinstance(remote_findings, dict):
+            for finding_id, remote_finding in remote_findings.items():
+                local_finding = local_findings.get(finding_id)
+                if not isinstance(local_finding, dict) or not isinstance(remote_finding, dict):
+                    continue
+                for key in _SERVER_OWNED_FINDING_KEYS:
+                    if key in remote_finding:
+                        local_finding[key] = copy.deepcopy(remote_finding[key])
+    for key in _SERVER_OWNED_REPORT_KEYS:
+        value = remote_report.get(key)
+        if key == "n0s1_tasks" and n0s1_tasks is not None:
+            value = n0s1_tasks
+        if value is not None:
+            merged[key] = copy.deepcopy(value)
+        else:
+            merged.pop(key, None)  # backend no longer publishes it: don't keep a stale copy
+    return merged
+
+
 class SecretScanner():
     def __init__(self, target=None, regex_file=regex_file_default_value, config_file=config_file_default_value,
                  report_file=report_file_default_value, report_format=report_format_default_value,
@@ -120,6 +167,8 @@ class SecretScanner():
         self.n0s1_token = None
         self.wait = None
         self.allow_secret_upload = False
+        self.last_ai_task_state = None
+        self.last_next_poll_after = None
 
         self.regex_config = None
         self.cfg = None
@@ -685,6 +734,8 @@ class SecretScanner():
                 return "error"
 
             ai_status = status_data.get("ai_analysis_status")
+            n0s1_tasks = status_data.get("n0s1_tasks")
+            self._record_tasks(n0s1_tasks)
 
             if ai_status == "waiting_client":
                 remote_report = status_data.get("report")
@@ -710,6 +761,7 @@ class SecretScanner():
                 updated_report = n0s1_pro.execute_request_validators(target_report)
                 r = n0s1_pro.upload_responses(report_uuid, updated_report)
                 if r and 200 <= r.status_code < 300:
+                    self._save_report(report_file_path, local_report, updated_report, n0s1_tasks)
                     self.log_message("HTTP responses uploaded. Backend will compute verdicts.")
                     self.log_message(f"Run again to check status: n0s1 analyze --report-uuid {report_uuid}")
                     return "pending_verdict"
@@ -718,16 +770,13 @@ class SecretScanner():
                     self.log_message(f"Failed to upload responses. HTTP status: [{status_code}]")
                     return "error"
 
+            # Every other state: refresh the local report so it reflects the
+            # backend's view (n0s1_tasks, ai_report, ...). Callers decide whether
+            # to call again from the report, not from the exit code.
+            self._save_report(report_file_path, local_report, status_data.get("report"), n0s1_tasks)
+
             if ai_status == "complete":
                 self.log_message(f"AI analysis complete for report [{report_uuid}].")
-                remote_report = status_data.get("report")
-                if remote_report and report_file_path:
-                    try:
-                        with open(report_file_path, "w") as f:
-                            json.dump(remote_report, f, indent=2)
-                        self.log_message(f"Updated report saved to [{report_file_path}].")
-                    except Exception as e:
-                        self.log_message(f"Could not save report: {e}")
                 return "complete"
 
             if ai_status in ("pending", "pending_step1_batch", "pending_verdict"):
@@ -741,6 +790,45 @@ class SecretScanner():
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
 
+    def _record_tasks(self, n0s1_tasks):
+        """Remember the backend's ai_validation state and poll hint from n0s1_tasks."""
+        self.last_ai_task_state = None
+        self.last_next_poll_after = None
+        if not isinstance(n0s1_tasks, dict):
+            return
+        task = (n0s1_tasks.get("tasks") or {}).get("ai_validation")
+        if isinstance(task, dict):
+            self.last_ai_task_state = task.get("state")
+        hint = n0s1_tasks.get("next_poll_after")
+        if isinstance(hint, (int, float)) and hint >= 0:
+            self.last_next_poll_after = hint
+
+    def _save_report(self, report_file_path, local_report, remote_report, n0s1_tasks=None):
+        """Write the merged report to report_file_path (atomically). No-op without a path."""
+        if not report_file_path or (not remote_report and n0s1_tasks is None):
+            return
+        if local_report is None and os.path.exists(report_file_path):
+            try:
+                with open(report_file_path) as f:
+                    local_report = json.load(f)
+            except Exception as e:
+                self.log_message(f"Could not read local report [{report_file_path}], not overwriting it: {e}")
+                return
+        merged = _merge_server_fields(local_report, remote_report or {}, n0s1_tasks)
+        tmp_path = f"{report_file_path}.tmp"
+        try:
+            with open(tmp_path, "w") as f:
+                json.dump(merged, f, indent=2)
+            os.replace(tmp_path, report_file_path)
+            if self.debug:
+                self.log_message(f"Updated report saved to [{report_file_path}].")
+        except Exception as e:
+            self.log_message(f"Could not save report: {e}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
     def analyze_blocking(self, wait_minutes: int, poll_interval: int = 30) -> str:
         """Poll analyze() until a terminal state or timeout.
 
@@ -752,7 +840,16 @@ class SecretScanner():
         deadline = time.monotonic() + wait_seconds
         while True:
             status = self.analyze()
-            if status not in _PENDING:
+            if status == "error":
+                return status
+            state = self.last_ai_task_state
+            if state is not None:
+                # Backend publishes n0s1_tasks: it decides whether there's more to do
+                # (also covers states this CLI doesn't know, e.g. pending_step4_batch).
+                keep_polling = state in _ACTIVE_TASK_STATES
+            else:
+                keep_polling = status in _PENDING  # older backend
+            if not keep_polling:
                 return status
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -760,7 +857,9 @@ class SecretScanner():
                     f"Timed out waiting for AI analysis after {wait_minutes}m (last status: {status})."
                 )
                 return "timeout"
-            sleep_for = min(poll_interval, remaining)
+            hint = self.last_next_poll_after
+            wait = poll_interval if hint is None else max(int(hint), _MIN_POLL_SECONDS)
+            sleep_for = min(wait, remaining)
             self.log_message(
                 f"Status [{status}] — retrying in {int(sleep_for)}s "
                 f"({int(remaining / 60)}m remaining)."

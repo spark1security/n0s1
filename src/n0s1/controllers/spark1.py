@@ -78,6 +78,17 @@ def decrypt_sensitive_report(report_sensitive_json: dict, raw_key_b64: str) -> d
     return report_sensitive_json
 
 
+# Report keys owned by the backend (e.g. n0s1_tasks). Never sent back: the
+# backend discards them and older backends reject unknown top-level keys.
+_SERVER_OWNED_REPORT_KEYS = ("n0s1_tasks",)
+
+
+def _without_server_owned(report: dict) -> dict:
+    if not isinstance(report, dict):
+        return report
+    return {k: v for k, v in report.items() if k not in _SERVER_OWNED_REPORT_KEYS}
+
+
 def _has_sensitive_secrets(sensitive_json: dict) -> bool:
     """Return True if sensitive_json contains at least one non-empty sensitive_secret."""
     for finding in (sensitive_json or {}).get("findings", {}).values():
@@ -342,7 +353,7 @@ class Spark1(http_client.HttpClient):
             return None
         upload_report_url = self.base_url + "/api/v1/scans"
         try:
-            payload = dict(report)
+            payload = _without_server_owned(report)
             if ai_analysis:
                 payload["ai_analysis"] = True
             r = self._post_request(upload_report_url, json=payload)
@@ -396,7 +407,7 @@ class Spark1(http_client.HttpClient):
             return None
         url = f"{self.base_url}/api/v1/scans/{report_uuid}"
         try:
-            r = self._patch_request(url, json=report)
+            r = self._patch_request(url, json=_without_server_owned(report))
             return r
         except Exception as ex:
             logging.info(str(ex))
@@ -408,7 +419,7 @@ class Spark1(http_client.HttpClient):
                 url = f"{self.base_url}/api/v1/scans/{report_uuid}/analyze"
                 r = self._post_request(url, json={})
             else:
-                payload = dict(report or {})
+                payload = _without_server_owned(report or {})
                 payload["ai_analysis"] = True
                 url = f"{self.base_url}/api/v1/scans/analyze"
                 r = self._post_request(url, json=payload)

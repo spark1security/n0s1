@@ -721,9 +721,10 @@ def analyze_report(
         report_file:  Path to the local report JSON file.  Required when the backend
                       is in "waiting_client" state so real credentials can be injected
                       into the HTTP validator requests.
-        wait_minutes: If set, poll the backend every 30 s until a terminal state or
-                      this many minutes elapse.  Returns ai_analysis_status="timeout"
-                      if the deadline is reached without completion.
+        wait_minutes: If set, poll the backend (at the pace it suggests in
+                      n0s1_tasks.next_poll_after, else every 30 s) until a terminal
+                      state or this many minutes elapse.  Returns
+                      ai_analysis_status="timeout" if the deadline is reached.
 
     Returns:
         AnalysisStatus with ai_analysis_status set to one of:
