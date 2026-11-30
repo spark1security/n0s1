@@ -130,9 +130,33 @@ def _get_local_ip():
     return local_ip
 
 
+def _as_dict(value) -> dict:
+    """Headers/params arrive as a dict (old format) or [[name, value], ...] pairs
+    (HttpRequest schema v2). Normalise to a dict without losing entries."""
+    if isinstance(value, dict):
+        return {str(k): v for k, v in value.items()}
+    out = {}
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[0] is not None:
+                out[str(item[0])] = item[1]
+    return out
+
+
+def _find_key(mapping: dict, name: str):
+    """Case-insensitive lookup of an existing key (HTTP header names are case-insensitive)."""
+    lname = name.lower()
+    return next((k for k in mapping if k.lower() == lname), None)
+
+
+_API_KEY_HEADERS = ("X-API-Key", "X-Auth-Token", "X-Access-Token", "Api-Key")
+_TOKEN_PARAMS = ("api_key", "token", "access_token", "apikey", "key")
+
+
 def _inject_cred(req_validator, cred):
     import copy
     req_validator_sensitive = copy.deepcopy(req_validator)
+    cred = cred.strip() if isinstance(cred, str) else cred  # scanned secrets may end with a newline
 
     # Basic auth tuple: replace second element (password/token)
     auth = req_validator_sensitive.get("auth")
@@ -140,40 +164,78 @@ def _inject_cred(req_validator, cred):
         req_validator_sensitive["auth"] = (auth[0], cred)
         return req_validator_sensitive
 
-    headers = req_validator_sensitive.get("headers", {})
-    if not isinstance(headers, dict):
-        headers = {}
+    headers = _as_dict(req_validator_sensitive.get("headers"))
+    params = _as_dict(req_validator_sensitive.get("params"))
     req_validator_sensitive["headers"] = headers
-    auth_header = headers.get("Authorization", "")
+    req_validator_sensitive["params"] = params
+    auth_key = _find_key(headers, "Authorization")
+    auth_header = str(headers.get(auth_key, "")) if auth_key else ""
 
     # Bearer / Token header
     for scheme in ("Bearer", "Token", "Basic"):
         if auth_header.lower().startswith(scheme.lower() + " "):
-            headers["Authorization"] = f"{scheme} {cred}"
+            headers[auth_key] = f"{scheme} {cred}"
             return req_validator_sensitive
 
     # Replace any bare Authorization header value
     if auth_header:
-        headers["Authorization"] = cred
+        headers[auth_key] = cred
         return req_validator_sensitive
 
-    # Common API-key headers
-    for key in ("X-API-Key", "X-Auth-Token", "X-Access-Token", "Api-Key", "api-key"):
-        if key in headers:
+    # Common API-key headers (keep the validator's own spelling, e.g. X-Api-Key)
+    for name in _API_KEY_HEADERS:
+        key = _find_key(headers, name)
+        if key:
             headers[key] = cred
             return req_validator_sensitive
 
     # Query-param tokens
-    params = req_validator_sensitive.get("params", {})
-    for key in ("api_key", "token", "access_token", "apikey", "key"):
-        if key in params:
+    for name in _TOKEN_PARAMS:
+        key = _find_key(params, name)
+        if key:
             params[key] = cred
             return req_validator_sensitive
 
     # Fallback: set Authorization header as a bearer token
     headers["Authorization"] = f"Bearer {cred}"
-    req_validator_sensitive["headers"] = headers
     return req_validator_sensitive
+
+
+_REDACTED = "[REDACTED]"
+
+
+def _redact(value, secrets):
+    """Replace every occurrence of the given secrets in strings inside value."""
+    secrets = sorted({s for s in secrets if isinstance(s, str) and len(s) >= 6}, key=len, reverse=True)
+    if not secrets:
+        return value
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, _REDACTED)
+        return value
+    if isinstance(value, dict):
+        return {_redact(k, secrets): _redact(v, secrets) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact(v, secrets) for v in value]
+    return value
+
+
+def _request_secret_values(req: dict) -> list:
+    """Values that may carry a credential in a request (for redacting error text)."""
+    values = list(_as_dict(req.get("headers")).values()) + list(_as_dict(req.get("params")).values())
+    auth = req.get("auth")
+    if isinstance(auth, (tuple, list)) and len(auth) == 2:
+        values.append(auth[1])
+    out = []
+    for v in values:
+        if not isinstance(v, str):
+            continue
+        parts = v.split()
+        if len(parts) > 1:  # "Bearer <token>" → redact "<token>", keep the scheme word readable
+            out.extend(p for p in parts if p.lower() not in ("bearer", "token", "basic"))
+        else:
+            out.append(v.strip())
+    return out
 
 
 def _build_basic_auth_retry(req: dict, original_kwargs: dict) -> dict | None:
@@ -191,12 +253,8 @@ def _build_basic_auth_retry(req: dict, original_kwargs: dict) -> dict | None:
 
 def _execute_request(req: dict, timeout: int = 15) -> dict:
     try:
-        headers = req.get("headers", {})
-        if not isinstance(headers, dict):
-            headers = {}
-        params = req.get("params", {})
-        if not isinstance(params, dict):
-            params = {}
+        headers = _as_dict(req.get("headers"))
+        params = _as_dict(req.get("params"))
         kwargs = {
             "method": req.get("method", None),
             "url": req.get("url", None),
@@ -232,7 +290,10 @@ def _execute_request(req: dict, timeout: int = 15) -> dict:
     except requests.exceptions.Timeout:
         return {"status_code": None, "headers": {}, "body": "", "error": "request timed out"}
     except Exception as exc:
-        return {"status_code": None, "headers": {}, "body": "", "error": str(exc)}
+        # Exception text can quote the request (e.g. "Invalid header value b'Bearer <secret>'"):
+        # never let a credential reach the report, the backend or the AI prompt.
+        error = _redact(f"{type(exc).__name__}: {exc}", _request_secret_values(req))
+        return {"status_code": None, "headers": {}, "body": "", "error": error}
 
 
 class Spark1(http_client.HttpClient):
@@ -538,9 +599,14 @@ class Spark1(http_client.HttpClient):
                     self.last_validation["skipped_no_key"] += 1
                     continue
                 cred = plaintext(finding_id) or finding.get("mocked_secret", "")
+                if isinstance(cred, str):
+                    cred = cred.strip()
                 if cred:
                     req_validator = _inject_cred(req_validator, cred)
                 resp = _execute_request(req_validator)
+                # The response is uploaded and sent to the AI for the verdict: strip
+                # any echo of the credential (body, headers, error text).
+                resp = _redact(resp, [cred, plaintext(finding_id) or ""])
             else:
                 resp = {
                     "status_code": 503,
