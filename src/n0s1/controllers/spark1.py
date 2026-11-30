@@ -1,4 +1,5 @@
 import base64
+import copy
 import logging
 import os
 import socket
@@ -430,13 +431,19 @@ class Spark1(http_client.HttpClient):
 
 
     def execute_request_validators(self, remote_report: dict) -> dict:
-        """Client-side step 2: inject credentials and execute each request_validator."""
+        """Client-side step 2: inject credentials and execute each request_validator.
+
+        The one-time key decrypts a private copy of the report that is used only
+        to read credentials. The returned report (which is uploaded to the
+        backend) never contains plaintext: findings that weren't tested keep
+        their original ciphertext, tested findings drop sensitive_secret.
+        """
         report_uuid = remote_report.get("uuid", "")
         key = self.retrieve_key(report_uuid)
-        sensitive_report = decrypt_sensitive_report(remote_report, key)
-        findings = sensitive_report.get("findings", {})
+        sensitive_report = decrypt_sensitive_report(copy.deepcopy(remote_report), key)
+        sensitive_findings = sensitive_report.get("findings", {})
         cred = None
-        for finding_id, finding in findings.items():
+        for finding_id, finding in remote_report.get("findings", {}).items():
             req_validator = finding.get("ai_report", {}).get("request_validator")
             if not req_validator:
                 continue
@@ -446,7 +453,7 @@ class Spark1(http_client.HttpClient):
                 if finding.get("ai_report", {}).get("response_validator"):
                     continue
                 cred = (
-                        findings.get(finding_id, {}).get("sensitive_secret")
+                        sensitive_findings.get(finding_id, {}).get("sensitive_secret")
                         or finding.get("mocked_secret", "")
                 )
                 if cred:
@@ -460,9 +467,10 @@ class Spark1(http_client.HttpClient):
                     "error": "request_not_submitted",
                 }
             finding.setdefault("ai_report", {})["response_validator"] = resp
-            remote_report["findings"][finding_id] = finding
             finding.pop("sensitive_secret", None)
         del key
         del cred
+        del sensitive_findings
+        del sensitive_report
         return remote_report
 
