@@ -743,8 +743,12 @@ class SecretScanner():
                     self.log_message("Backend returned no report data.")
                     return "error"
 
+                # Custody: with --allow-secret-upload the backend holds the ciphertext
+                # (and the key); otherwise the ciphertext lives only in the local
+                # report and the backend only holds the key (split custody).
+                backend_custody = bool(spark1._has_sensitive_secrets(remote_report))
                 target_report = local_report
-                if not target_report or spark1._has_sensitive_secrets(remote_report):
+                if not target_report or backend_custody:
                     target_report = remote_report
                 else:
                     # Insert ["ai_report"] in target_report report if missing
@@ -759,9 +763,24 @@ class SecretScanner():
                     target_report["uuid"] = report_uuid
 
                 updated_report = n0s1_pro.execute_request_validators(target_report)
-                r = n0s1_pro.upload_responses(report_uuid, updated_report)
+                summary = getattr(n0s1_pro, "last_validation", None) or {}
+                if summary.get("skipped_no_key"):
+                    self.log_message(
+                        f"{summary['skipped_no_key']} finding(s) not validated: the one-time report key "
+                        f"for [{report_uuid}] was already used or expired. Run a new scan to validate them."
+                    )
+                    if not summary.get("executed"):
+                        return "error"
+                r = n0s1_pro.upload_responses(report_uuid, updated_report, include_secrets=backend_custody)
                 if r and 200 <= r.status_code < 300:
-                    self._save_report(report_file_path, local_report, updated_report, n0s1_tasks)
+                    if backend_custody:
+                        # The backend holds the ciphertext and its new key. Any local
+                        # copy is under the consumed key and can never be decrypted.
+                        self._save_report(report_file_path, local_report, updated_report, n0s1_tasks,
+                                          drop_local_secrets=True)
+                    else:
+                        local_base = self._keep_secrets_local(n0s1_pro, report_uuid, local_report, updated_report)
+                        self._save_report(report_file_path, local_base, updated_report, n0s1_tasks)
                     self.log_message("HTTP responses uploaded. Backend will compute verdicts.")
                     self.log_message(f"Run again to check status: n0s1 analyze --report-uuid {report_uuid}")
                     return "pending_verdict"
@@ -790,6 +809,39 @@ class SecretScanner():
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
 
+    def _keep_secrets_local(self, n0s1_pro, report_uuid, local_report, updated_report):
+        """Split custody: store the new key on the backend (/rekey) and the new
+        ciphertext only in the local report. Returns the local report to save.
+
+        If the rekey fails, the remaining secrets are dropped locally: their old
+        key is consumed and the new one was never stored, so they're unusable.
+        """
+        new_key = n0s1_pro.take_pending_rekey(report_uuid)
+        if not isinstance(local_report, dict):
+            return local_report  # no local copy loaded: nothing was encrypted locally
+        base = copy.deepcopy(local_report)
+        new_version = n0s1_pro.rekey(report_uuid, new_key) if new_key else None
+        del new_key
+        if base.get("report_key_version") is not None and new_version is None:
+            base.pop("report_key_version", None)
+        updated_findings = (updated_report or {}).get("findings", {})
+        for finding_id, finding in (base.get("findings") or {}).items():
+            if not isinstance(finding, dict):
+                continue
+            new_ct = (updated_findings.get(finding_id) or {}).get("sensitive_secret")
+            if new_ct and new_version is not None:
+                finding["sensitive_secret"] = new_ct
+            else:
+                finding.pop("sensitive_secret", None)
+        if new_version is not None:
+            base["report_key_version"] = new_version
+        elif any(f.get("sensitive_secret") for f in updated_findings.values() if isinstance(f, dict)):
+            self.log_message(
+                f"Could not store a new report key for [{report_uuid}]; findings not validated yet "
+                f"will need a new scan."
+            )
+        return base
+
     def _record_tasks(self, n0s1_tasks):
         """Remember the backend's ai_validation state and poll hint from n0s1_tasks."""
         self.last_ai_task_state = None
@@ -803,7 +855,8 @@ class SecretScanner():
         if isinstance(hint, (int, float)) and hint >= 0:
             self.last_next_poll_after = hint
 
-    def _save_report(self, report_file_path, local_report, remote_report, n0s1_tasks=None):
+    def _save_report(self, report_file_path, local_report, remote_report, n0s1_tasks=None,
+                     drop_local_secrets=False):
         """Write the merged report to report_file_path (atomically). No-op without a path."""
         if not report_file_path or (not remote_report and n0s1_tasks is None):
             return
@@ -814,6 +867,9 @@ class SecretScanner():
             except Exception as e:
                 self.log_message(f"Could not read local report [{report_file_path}], not overwriting it: {e}")
                 return
+        if drop_local_secrets and isinstance(local_report, dict):
+            local_report = spark1._without_secrets(local_report)
+            local_report.pop("report_key_version", None)
         merged = _merge_server_fields(local_report, remote_report or {}, n0s1_tasks)
         tmp_path = f"{report_file_path}.tmp"
         try:

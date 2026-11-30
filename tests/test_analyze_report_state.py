@@ -148,6 +148,76 @@ class AnalyzeReportStateTest(unittest.TestCase):
         self.assertEqual(saved["findings"]["f1"]["ai_report"]["response_validator"], {"status_code": 200})
         self.assertEqual(saved["findings"]["f1"]["local_note"], "kept")
 
+    def test_waiting_client_with_unusable_key_does_not_upload(self):
+        remote_findings = {"f1": {"id": "f1", "sensitive_secret": "CIPHERTEXT",
+                                  "ai_report": {"request_validator": {"url": "https://api"}}}}
+        self.client.get_scan_status.return_value = _status("waiting_client", "running",
+                                                           remote_findings, next_poll_after=0)
+
+        def execute(report):
+            self.client.last_validation = {"executed": 0, "skipped_no_key": 1, "reencrypted": 0}
+            return report
+        self.client.execute_request_validators.side_effect = execute
+        self.assertEqual(self._scanner().analyze(), "error")
+        self.client.upload_responses.assert_not_called()
+
+    def _split_custody_call(self, rekey_version):
+        """Local report holds ciphertext (no --allow-secret-upload); backend doesn't."""
+        local = copy.deepcopy(self.local)
+        local["findings"]["f2"] = {"id": "f2", "sensitive_secret": "OLD-CT-2"}
+        local["findings"]["f1"]["sensitive_secret"] = "OLD-CT-1"
+        self._write(local)
+        remote_findings = {"f1": {"id": "f1", "ai_report": {"request_validator": {"url": "https://api"}}},
+                           "f2": {"id": "f2"}}
+        self.client.get_scan_status.return_value = _status("waiting_client", "running",
+                                                           remote_findings, next_poll_after=0)
+
+        def execute(report):
+            out = copy.deepcopy(report)
+            out["findings"]["f1"].pop("sensitive_secret", None)
+            out["findings"]["f1"].setdefault("ai_report", {})["response_validator"] = {"status_code": 200}
+            out["findings"]["f2"]["sensitive_secret"] = "NEW-CT-2"
+            self.client.last_validation = {"executed": 1, "skipped_no_key": 0, "reencrypted": 1}
+            return out
+        self.client.execute_request_validators.side_effect = execute
+        self.client.upload_responses.return_value = MagicMock(status_code=200)
+        self.client.take_pending_rekey.return_value = "NEW-KEY"
+        self.client.rekey.return_value = rekey_version
+        s = scanner.SecretScanner(report_file=self.report_path, n0s1_token="tok")  # no --report-uuid
+        return s.analyze()
+
+    def test_split_custody_keeps_new_ciphertext_locally_and_rekeys(self):
+        self.assertEqual(self._split_custody_call(rekey_version=2), "pending_verdict")
+        self.assertFalse(self.client.upload_responses.call_args.kwargs["include_secrets"])
+        self.client.rekey.assert_called_once_with(UUID, "NEW-KEY")
+        saved = self._read()
+        self.assertEqual(saved["findings"]["f2"]["sensitive_secret"], "NEW-CT-2")
+        self.assertNotIn("sensitive_secret", saved["findings"]["f1"])
+        self.assertEqual(saved["report_key_version"], 2)
+        self.assertNotIn("NEW-KEY", json.dumps(saved))
+
+    def test_split_custody_rekey_failure_drops_unusable_secrets(self):
+        self._split_custody_call(rekey_version=None)
+        saved = self._read()
+        self.assertFalse(any("sensitive_secret" in f for f in saved["findings"].values()))
+        self.assertNotIn("report_key_version", saved)
+
+    def test_backend_custody_drops_stale_local_ciphertext(self):
+        local = copy.deepcopy(self.local)
+        local["findings"]["f1"]["sensitive_secret"] = "OLD-CT-1"
+        self._write(local)
+        remote_findings = {"f1": {"id": "f1", "sensitive_secret": "SERVER-CT",
+                                  "ai_report": {"request_validator": {"url": "https://api"}}}}
+        self.client.get_scan_status.return_value = _status("waiting_client", "running",
+                                                           remote_findings, next_poll_after=0)
+        self.client.execute_request_validators.side_effect = lambda r: (
+            setattr(self.client, "last_validation", {"executed": 1, "skipped_no_key": 0}) or r)
+        self.client.upload_responses.return_value = MagicMock(status_code=200)
+        self._scanner().analyze()
+        self.assertTrue(self.client.upload_responses.call_args.kwargs["include_secrets"])
+        self.assertNotIn("sensitive_secret", self._read()["findings"]["f1"])
+        self.client.rekey.assert_not_called()
+
     def test_spark1_never_uploads_server_owned_keys(self):
         client = _REAL_SPARK1.__new__(_REAL_SPARK1)
         client.base_url = "https://api.example"

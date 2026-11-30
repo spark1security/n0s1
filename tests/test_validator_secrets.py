@@ -42,6 +42,7 @@ class ValidatorSecretsTest(unittest.TestCase):
         self.report = {"uuid": "u-1", "findings": copy.deepcopy(encrypted["findings"])}
         self.client = spark1.Spark1.__new__(spark1.Spark1)
         self.client.retrieve_key = MagicMock(return_value=self.key_b64)
+        self.client.last_key_version = None
         self.sent = []
 
     def _run(self, report=None):
@@ -56,10 +57,104 @@ class ValidatorSecretsTest(unittest.TestCase):
         for secret in self.plain.values():
             self.assertNotIn(secret, out)
 
-    def test_untested_findings_keep_original_ciphertext(self):
-        out = self._run()["findings"]
+    def _decrypt_with_pending_key(self, report):
+        _, key_b64 = self.client._pending_rekey
+        return spark1.decrypt_sensitive_report(copy.deepcopy(report), key_b64)
+
+    def test_untested_findings_are_reencrypted_under_a_new_key(self):
+        out = self._run()
         for fid in ("no_validator", "already_done"):
-            self.assertEqual(out[fid]["sensitive_secret"], self.ciphertext[fid])
+            self.assertNotEqual(out["findings"][fid]["sensitive_secret"], self.ciphertext[fid])
+        decrypted = self._decrypt_with_pending_key(out)["findings"]
+        for fid in ("no_validator", "already_done"):
+            self.assertEqual(decrypted[fid]["sensitive_secret"], self.plain[fid])
+        self.assertEqual(self.client.last_validation["reencrypted"], 2)
+
+    def test_new_key_is_not_in_the_report(self):
+        out = self._run()
+        self.assertNotIn(self.client._pending_rekey[1], json.dumps(out))
+
+    def test_upload_sends_new_key_once(self):
+        out = self._run()
+        _, key_b64 = self.client._pending_rekey
+        self.client.base_url = "https://api.example"
+        self.client._patch_request = MagicMock(return_value=MagicMock(status_code=200))
+        self.client.upload_responses("u-1", out)
+        self.assertEqual(self.client._patch_request.call_args.kwargs["json"]["rekey"],
+                         {"encrypted_key": key_b64})
+        self.assertIsNone(self.client._pending_rekey)
+        self.client.upload_responses("u-1", out)
+        self.assertNotIn("rekey", self.client._patch_request.call_args.kwargs["json"])
+
+    def test_rekey_is_bound_to_its_report(self):
+        out = self._run()
+        self.client.base_url = "https://api.example"
+        self.client._patch_request = MagicMock(return_value=MagicMock(status_code=200))
+        self.client.upload_responses("another-report", out)
+        self.assertNotIn("rekey", self.client._patch_request.call_args.kwargs["json"])
+
+    def test_no_rekey_when_no_secret_is_still_needed(self):
+        for fid in ("no_validator", "already_done"):
+            self.report["findings"][fid].pop("sensitive_secret")
+        self._run()
+        self.assertIsNone(self.client._pending_rekey)
+
+    def test_second_call_with_new_key_can_use_the_secret(self):
+        first = self._run()
+        _, new_key = self.client._pending_rekey
+        first["findings"]["no_validator"]["ai_report"] = {"request_validator": _validator()}
+        self.client.retrieve_key = MagicMock(return_value=new_key)
+        self.sent.clear()
+        second = self._run(first)
+        self.assertEqual(self.sent, [f"Bearer {self.plain['no_validator']}"])
+        self.assertNotIn(self.plain["no_validator"], json.dumps(second))
+
+    def test_consumed_key_skips_findings_instead_of_sending_ciphertext(self):
+        self.client.retrieve_key = MagicMock(return_value=None)  # 410 consumed / expired
+        out = self._run()
+        self.assertEqual(self.sent, [])  # nothing sent: no ciphertext, no masked secret
+        self.assertEqual(self.client.last_validation["skipped_no_key"], 1)
+        self.assertNotIn("response_validator", out["findings"]["tested"]["ai_report"])
+        self.assertIsNone(self.client._pending_rekey)
+
+    def test_key_version_mismatch_is_not_decrypted(self):
+        self.report["report_key_version"] = 1
+
+        def retrieve(_uuid):
+            self.client.last_key_version = 2
+            return self.key_b64
+        self.client.retrieve_key = MagicMock(side_effect=retrieve)
+        self._run()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.client.last_validation["skipped_no_key"], 1)
+
+    def test_split_custody_upload_sends_no_secret_and_no_key(self):
+        out = self._run()
+        self.client.base_url = "https://api.example"
+        self.client._patch_request = MagicMock(return_value=MagicMock(status_code=200))
+        self.client.upload_responses("u-1", out, include_secrets=False)
+        payload = self.client._patch_request.call_args.kwargs["json"]
+        self.assertNotIn("rekey", payload)
+        self.assertFalse(any("sensitive_secret" in f for f in payload["findings"].values()))
+        self.assertTrue(out["findings"]["no_validator"].get("sensitive_secret"))  # caller's copy keeps it
+        self.assertIsNotNone(self.client.take_pending_rekey("u-1"))               # key left for /rekey
+
+    def test_rekey_posts_new_key_and_returns_version(self):
+        self.client.base_url = "https://api.example"
+        self.client._post_request = MagicMock(return_value=MagicMock(
+            status_code=201, json=MagicMock(return_value={"key_version": 3})))
+        self.assertEqual(self.client.rekey("u-1", "a2V5"), 3)
+        url = self.client._post_request.call_args.args[0]
+        self.assertTrue(url.endswith("/api/v1/scans/u-1/rekey"))
+        self.assertEqual(self.client._post_request.call_args.kwargs["json"], {"encrypted_key": "a2V5"})
+
+    def test_findings_without_secrets_still_use_mocked_secret(self):
+        report = {"uuid": "u-2", "findings": {
+            "m": {"id": "m", "mocked_secret": "mock-123",
+                  "ai_report": {"request_validator": _validator()}}}}
+        self.client.retrieve_key = MagicMock(side_effect=AssertionError("no key needed"))
+        self._run(report)
+        self.assertEqual(self.sent, ["Bearer mock-123"])
 
     def test_tested_findings_drop_secret_and_get_response(self):
         out = self._run()["findings"]

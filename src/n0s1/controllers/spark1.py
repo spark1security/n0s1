@@ -90,6 +90,19 @@ def _without_server_owned(report: dict) -> dict:
     return {k: v for k, v in report.items() if k not in _SERVER_OWNED_REPORT_KEYS}
 
 
+def _without_secrets(report: dict) -> dict:
+    """Copy of report with every finding's sensitive_secret removed."""
+    if not isinstance(report, dict):
+        return report
+    out = dict(report)
+    findings = report.get("findings")
+    if isinstance(findings, dict):
+        out["findings"] = {fid: ({k: v for k, v in f.items() if k != "sensitive_secret"}
+                                 if isinstance(f, dict) else f)
+                           for fid, f in findings.items()}
+    return out
+
+
 def _has_sensitive_secrets(sensitive_json: dict) -> bool:
     """Return True if sensitive_json contains at least one non-empty sensitive_secret."""
     for finding in (sensitive_json or {}).get("findings", {}).values():
@@ -314,7 +327,9 @@ class Spark1(http_client.HttpClient):
         try:
             r = self._get_request(url)
             if r.status_code == 200:
-                return r.json().get("key")
+                body = r.json()
+                self.last_key_version = body.get("key_version")
+                return body.get("key")
             if r.status_code == 410:
                 body = r.json()
                 reason = body.get("error", "unknown")
@@ -403,15 +418,55 @@ class Spark1(http_client.HttpClient):
             logging.info(str(ex))
         return None
 
-    def upload_responses(self, report_uuid: str, report: dict):
+    def upload_responses(self, report_uuid: str, report: dict, include_secrets: bool = True):
+        """PATCH the report (validator responses) to the backend.
+
+        include_secrets=True  (backend custody, --allow-secret-upload): the
+            report's ciphertext is uploaded together with the pending new key.
+        include_secrets=False (split custody): no sensitive_secret is sent and
+            no key is attached; the caller keeps the ciphertext locally and sends
+            the new key with rekey().
+        """
         if not report_uuid or report is None:
             return None
         url = f"{self.base_url}/api/v1/scans/{report_uuid}"
+        payload = _without_server_owned(report)
+        if not include_secrets:
+            payload = _without_secrets(payload)
+        else:
+            pending = getattr(self, "_pending_rekey", None)
+            self._pending_rekey = None  # one attempt: if the upload fails, the new ciphertext isn't stored either
+            if pending and pending[0] == report_uuid:
+                payload = dict(payload)
+                payload["rekey"] = {"encrypted_key": pending[1]}
         try:
-            r = self._patch_request(url, json=_without_server_owned(report))
+            r = self._patch_request(url, json=payload)
             return r
         except Exception as ex:
             logging.info(str(ex))
+        return None
+
+    def take_pending_rekey(self, report_uuid: str):
+        """Return (and forget) the new key from the last execute_request_validators call."""
+        pending = getattr(self, "_pending_rekey", None)
+        self._pending_rekey = None
+        if pending and pending[0] == report_uuid:
+            return pending[1]
+        return None
+
+    def rekey(self, report_uuid: str, raw_key_b64: str):
+        """POST a new one-time key (after the previous one was consumed). Returns key_version or None."""
+        if not report_uuid or not raw_key_b64:
+            return None
+        url = f"{self.base_url}/api/v1/scans/{report_uuid}/rekey"
+        try:
+            r = self._post_request(url, json={"encrypted_key": raw_key_b64})
+            if r and 200 <= r.status_code < 300:
+                return r.json().get("key_version")
+            logging.warning("rekey: failed status=%s report_uuid=%s",
+                            r.status_code if r else "N/A", report_uuid)
+        except Exception as ex:
+            logging.warning("rekey: exception report_uuid=%s: %s", report_uuid, ex)
         return None
 
     def submit_for_ai_analysis(self, report_uuid: str = None, report: dict = None):
@@ -439,11 +494,36 @@ class Spark1(http_client.HttpClient):
         their original ciphertext, tested findings drop sensitive_secret.
         """
         report_uuid = remote_report.get("uuid", "")
-        key = self.retrieve_key(report_uuid)
-        sensitive_report = decrypt_sensitive_report(copy.deepcopy(remote_report), key)
+        findings = remote_report.get("findings", {})
+        self._pending_rekey = None
+        self.last_validation = {"executed": 0, "skipped_no_key": 0, "reencrypted": 0}
+        original_ciphertext = {fid: f.get("sensitive_secret") for fid, f in findings.items()
+                               if isinstance(f, dict) and f.get("sensitive_secret")}
+
+        key = None
+        if original_ciphertext:
+            self.last_key_version = None
+            key = self.retrieve_key(report_uuid)
+            report_version = remote_report.get("report_key_version")
+            if key and report_version is not None and self.last_key_version is not None \
+                    and report_version != self.last_key_version:
+                logging.warning(
+                    "execute_request_validators: report %s is encrypted under key_version %s but "
+                    "the backend returned key_version %s; not decrypting",
+                    report_uuid, report_version, self.last_key_version,
+                )
+                key = None
+        sensitive_report = copy.deepcopy(remote_report)
+        if key:
+            sensitive_report = decrypt_sensitive_report(sensitive_report, key)
         sensitive_findings = sensitive_report.get("findings", {})
+
+        def plaintext(finding_id):
+            value = sensitive_findings.get(finding_id, {}).get("sensitive_secret")
+            return value if value and value != original_ciphertext.get(finding_id) else None
+
         cred = None
-        for finding_id, finding in remote_report.get("findings", {}).items():
+        for finding_id, finding in findings.items():
             req_validator = finding.get("ai_report", {}).get("request_validator")
             if not req_validator:
                 continue
@@ -452,10 +532,12 @@ class Spark1(http_client.HttpClient):
             if is_testable:
                 if finding.get("ai_report", {}).get("response_validator"):
                     continue
-                cred = (
-                        sensitive_findings.get(finding_id, {}).get("sensitive_secret")
-                        or finding.get("mocked_secret", "")
-                )
+                if finding_id in original_ciphertext and not plaintext(finding_id):
+                    # Key consumed/expired/mismatched: never send ciphertext (or the
+                    # masked secret) as if it were the credential.
+                    self.last_validation["skipped_no_key"] += 1
+                    continue
+                cred = plaintext(finding_id) or finding.get("mocked_secret", "")
                 if cred:
                     req_validator = _inject_cred(req_validator, cred)
                 resp = _execute_request(req_validator)
@@ -468,8 +550,29 @@ class Spark1(http_client.HttpClient):
                 }
             finding.setdefault("ai_report", {})["response_validator"] = resp
             finding.pop("sensitive_secret", None)
+            self.last_validation["executed"] += 1
+
+        # Re-encrypt the secrets still needed by a later call under a NEW one-time
+        # key. The key is sent with the upload (upload_responses) and stored by the
+        # backend together with the report; it never goes into the report itself.
+        still_needed = {fid: plaintext(fid) for fid, f in findings.items()
+                        if f.get("sensitive_secret") and plaintext(fid)}
+        if still_needed:
+            subset = {"findings": {fid: {"sensitive_secret": p} for fid, p in still_needed.items()}}
+            encrypted, raw_key = encrypt_sensitive_report(subset)
+            for fid in still_needed:
+                findings[fid]["sensitive_secret"] = encrypted["findings"][fid]["sensitive_secret"]
+            # Ciphertext we couldn't decrypt is under the old key, which the rekey
+            # replaces: it could never be decrypted again, so drop it.
+            for fid, f in findings.items():
+                if f.get("sensitive_secret") and fid not in still_needed:
+                    f.pop("sensitive_secret", None)
+            self._pending_rekey = (report_uuid, base64.b64encode(raw_key).decode())
+            self.last_validation["reencrypted"] = len(still_needed)
+            del raw_key, encrypted, subset
         del key
         del cred
+        del still_needed
         del sensitive_findings
         del sensitive_report
         return remote_report
