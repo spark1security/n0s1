@@ -98,5 +98,32 @@ class RuleRequestsTest(unittest.TestCase):
         self.assertNotIn("response_validators", out["findings"]["g"]["ai_report"])
 
 
+class BodyLimitTest(unittest.TestCase):
+    """Backend design Q9: findings whose rule has `analyze` keep up to 16 KB of each body."""
+
+    def _run(self, rule_config):
+        big = "x" * 20000
+        report = {"uuid": "u", "findings": {"f": {
+            "id": "f", "mocked_secret": "mock-value-0000",
+            "details": {"matched_regex_config": rule_config},
+            "ai_report": {"request_validators": [{"method": "GET", "url": f"https://api.example/x?k={PH}",
+                                                  "headers": [], "params": [], "body": None, "auth": None,
+                                                  "notes": "", "testable": True}],
+                          "request_validator": {"method": "GET", "url": "https://api.example/x",
+                                                "testable": True}}}}}
+        client = spark1.Spark1.__new__(spark1.Spark1)
+        client.retrieve_key = MagicMock(return_value=None)
+        with patch.object(spark1.requests, "request",
+                          MagicMock(return_value=MagicMock(status_code=200, headers={}, text=big))):
+            out = client.execute_request_validators(report)
+        return len(out["findings"]["f"]["ai_report"]["response_validators"][0]["body"])
+
+    def test_analyze_rule_keeps_16kb(self):
+        self.assertEqual(self._run({"id": "r", "validate": "v", "analyze": "a"}), 16384)
+
+    def test_other_rules_keep_2000_characters(self):
+        self.assertEqual(self._run({"id": "r", "validate": "v"}), 2000)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -333,7 +333,11 @@ def _build_basic_auth_retry(req: dict, original_kwargs: dict) -> dict | None:
     }
 
 
-def _execute_request(req: dict, timeout: int = 15) -> dict:
+_DEFAULT_BODY_LIMIT = 2000
+_ANALYZE_BODY_LIMIT = 16384  # backend design Q9: `analyze` reads scopes/identity from the body
+
+
+def _execute_request(req: dict, timeout: int = 15, max_body: int = _DEFAULT_BODY_LIMIT) -> dict:
     try:
         headers = _as_dict(req.get("headers"))
         params = _as_dict(req.get("params"))
@@ -366,7 +370,7 @@ def _execute_request(req: dict, timeout: int = 15) -> dict:
         return {
             "status_code": resp.status_code,
             "headers": resp_headers,
-            "body": resp.text[:2000],
+            "body": resp.text[:max_body],
             "error": None,
         }
     except requests.exceptions.Timeout:
@@ -684,6 +688,8 @@ class Spark1(http_client.HttpClient):
                 if isinstance(cred, str):
                     cred = cred.strip()
                 tokens = _credential_tokens(finding)
+                rule_config = (finding.get("details") or {}).get("matched_regex_config") or {}
+                body_kwargs = {"max_body": _ANALYZE_BODY_LIMIT} if rule_config.get("analyze") else {}
                 templates = finding.get("ai_report", {}).get("request_validators")
                 if isinstance(templates, list) and templates:
                     # Rule path: run every request the rule defines, in order (Q4).
@@ -692,7 +698,7 @@ class Spark1(http_client.HttpClient):
                         if not isinstance(template, dict):
                             continue
                         request_ = _place_credential(template, cred, tokens)
-                        responses.append(_redact(_execute_request(request_),
+                        responses.append(_redact(_execute_request(request_, **body_kwargs),
                                                  [cred, plaintext(finding_id) or ""]))
                         del request_
                     finding["ai_report"]["response_validators"] = responses
@@ -700,7 +706,7 @@ class Spark1(http_client.HttpClient):
                         "status_code": None, "headers": {}, "body": "", "error": "no request to run"}
                 else:
                     req_validator = _place_credential(req_validator, cred, tokens)
-                    resp = _execute_request(req_validator)
+                    resp = _execute_request(req_validator, **body_kwargs)
                     # The response is uploaded and sent to the AI for the verdict: strip
                     # any echo of the credential (body, headers, error text).
                     resp = _redact(resp, [cred, plaintext(finding_id) or ""])
