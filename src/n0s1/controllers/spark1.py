@@ -1,4 +1,5 @@
 import base64
+import re
 import copy
 import logging
 import os
@@ -208,25 +209,81 @@ _REDACTED = "[REDACTED]"
 _PLACEHOLDER = "{{N0S1_SECRET}}"
 
 
-def _has_placeholder(value) -> bool:
+def _fill_placeholder(value, cred: str, tokens=(_PLACEHOLDER,)):
+    """Copy of a request template with every token replaced by the credential."""
     if isinstance(value, str):
-        return _PLACEHOLDER in value
+        for token in tokens:
+            value = value.replace(token, cred)
+        return value
     if isinstance(value, dict):
-        return any(_has_placeholder(v) for v in value.values())
+        return {k: _fill_placeholder(v, cred, tokens) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return any(_has_placeholder(v) for v in value)
+        return [_fill_placeholder(v, cred, tokens) for v in value]
+    return value
+
+
+def _contains_any(value, tokens) -> bool:
+    if isinstance(value, str):
+        return any(t in value for t in tokens)
+    if isinstance(value, dict):
+        return any(_contains_any(v, tokens) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_any(v, tokens) for v in value)
     return False
 
 
-def _fill_placeholder(value, cred: str):
-    """Copy of a request template with the placeholder replaced by the credential."""
-    if isinstance(value, str):
-        return value.replace(_PLACEHOLDER, cred)
-    if isinstance(value, dict):
-        return {k: _fill_placeholder(v, cred) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_fill_placeholder(v, cred) for v in value]
-    return value
+_MIN_EXAMPLE_TOKEN_LEN = 8
+_INLINE_FLAGS = re.compile(r"\(\?[aiLmsux]+\)")
+
+
+def _compile_rule_regex(regex):
+    """Compile a ruleset regex, moving inline flags like (?i) to the front (as the scanner does)."""
+    if not isinstance(regex, str) or not regex:
+        return None
+    flags = "".join(dict.fromkeys(m.group(0) for m in _INLINE_FLAGS.finditer(regex) if m.start() > 0))
+    if flags:
+        regex = flags + _INLINE_FLAGS.sub(lambda m: m.group(0) if m.start() == 0 else "", regex)
+    try:
+        return re.compile(regex)
+    except re.error:
+        return None
+
+
+def _example_token(rule_config: dict):
+    """The masked token the scanner put in mocked_secret for this rule: the rule's
+    `example`, or only its secret part when the example has surrounding text
+    (e.g. `key = "..."`), so that text is kept when the token is replaced."""
+    example = (rule_config or {}).get("example")
+    if not isinstance(example, str) or len(example) < _MIN_EXAMPLE_TOKEN_LEN or example == "<REDACTED>":
+        return None
+    pattern = _compile_rule_regex((rule_config or {}).get("regex"))
+    match = pattern.search(example) if pattern else None
+    if match and match.groups():
+        group = (rule_config or {}).get("secretGroup")
+        if isinstance(group, int) and 0 < group <= len(match.groups()):
+            secret = match.group(group)
+        else:
+            secret = next((g for g in match.groups() if g), None)
+        if isinstance(secret, str) and len(secret) >= _MIN_EXAMPLE_TOKEN_LEN:
+            return secret
+    return example
+
+
+def _credential_tokens(finding: dict):
+    """Where the credential goes in a request: {{N0S1_SECRET}} (rule path, cache) and
+    the masked example token the AI copied from mocked_secret (today's path)."""
+    tokens = [_PLACEHOLDER]
+    example = _example_token((finding.get("details") or {}).get("matched_regex_config") or {})
+    if example:
+        tokens.append(example)
+    return tokens
+
+
+def _place_credential(request_: dict, cred: str, tokens):
+    """Replace the tokens exactly when present; otherwise guess with _inject_cred."""
+    if _contains_any(request_, tokens):
+        return _fill_placeholder(request_, cred or "", tokens)
+    return _inject_cred(request_, cred) if cred else request_
 
 
 def _redact(value, secrets):
@@ -626,6 +683,7 @@ class Spark1(http_client.HttpClient):
                 cred = plaintext(finding_id) or finding.get("mocked_secret", "")
                 if isinstance(cred, str):
                     cred = cred.strip()
+                tokens = _credential_tokens(finding)
                 templates = finding.get("ai_report", {}).get("request_validators")
                 if isinstance(templates, list) and templates:
                     # Rule path: run every request the rule defines, in order (Q4).
@@ -633,10 +691,7 @@ class Spark1(http_client.HttpClient):
                     for template in templates:
                         if not isinstance(template, dict):
                             continue
-                        if _has_placeholder(template):
-                            request_ = _fill_placeholder(template, cred or "")
-                        else:
-                            request_ = _inject_cred(template, cred) if cred else template
+                        request_ = _place_credential(template, cred, tokens)
                         responses.append(_redact(_execute_request(request_),
                                                  [cred, plaintext(finding_id) or ""]))
                         del request_
@@ -644,8 +699,7 @@ class Spark1(http_client.HttpClient):
                     resp = responses[0] if responses else {
                         "status_code": None, "headers": {}, "body": "", "error": "no request to run"}
                 else:
-                    if cred:
-                        req_validator = _inject_cred(req_validator, cred)
+                    req_validator = _place_credential(req_validator, cred, tokens)
                     resp = _execute_request(req_validator)
                     # The response is uploaded and sent to the AI for the verdict: strip
                     # any echo of the credential (body, headers, error text).
