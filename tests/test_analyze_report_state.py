@@ -142,6 +142,7 @@ class AnalyzeReportStateTest(unittest.TestCase):
             return out
         self.client.execute_request_validators.side_effect = execute
         self.client.upload_responses.return_value = MagicMock(status_code=200)
+        self.client.take_pending_rekey.return_value = None   # nothing re-encrypted
 
         self.assertEqual(self._scanner().analyze(), "pending_verdict")
         saved = self._read()

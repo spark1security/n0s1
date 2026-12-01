@@ -288,11 +288,34 @@ def _analysis_needs_secret(finding: dict) -> bool:
     return isinstance(analyze, str) and bool(_HTTP_CALL.search(analyze))
 
 
+REVOKE_WARNING = ("Revoking a credential is permanent. Anything that still uses it (applications, CI jobs, "
+                  "integrations) will stop working. Rotate the credential where it is used before revoking.")
+
+
+def _revocation_needs_secret(finding: dict) -> bool:
+    """Backend phase 4: the credential may still be revoked (needs the secret)."""
+    cfg = (finding.get("details") or {}).get("matched_regex_config") or {}
+    if not cfg.get("revoke"):
+        return False
+    ai_report = finding.get("ai_report") or {}
+    verdict = ai_report.get("verdict")
+    if verdict is None:
+        return True                         # verdict pending: the credential may be live
+    if verdict.get("rule_result") != "valid":
+        return False
+    revocation = ai_report.get("revocation") or {}
+    if revocation.get("response") is not None:
+        return False                        # already sent: only the evaluation is left
+    return revocation.get("state") in ("available", "approved", "executing")
+
+
 def _secret_still_needed(finding: dict) -> bool:
     """Keep (re-encrypt) the secret only while a later step needs it: validation not run
-    yet, or a call-based analysis that may still run (backend design §8)."""
+    yet, a call-based analysis that may still run, or a possible revocation (§8, Q7)."""
     ai_report = finding.get("ai_report") or {}
     if not ai_report.get("response_validator"):
+        return True
+    if _revocation_needs_secret(finding):
         return True
     if not _analysis_needs_secret(finding):
         return False
@@ -619,6 +642,53 @@ class Spark1(http_client.HttpClient):
             logging.info(str(ex))
         return None
 
+    def _run_revocation(self, report_uuid, finding_id, finding, secret):
+        """Backend phase 4: claim the approved revocation (so it runs once), send it, then
+        run the validation again to confirm the credential no longer works."""
+        ai_report = finding["ai_report"]
+        revocation = ai_report.get("revocation") or {}
+        if not secret:
+            self.last_validation["skipped_no_key"] += 1
+            return
+        if not self.claim_revocation(report_uuid, finding_id, revocation.get("action_id")):
+            logging.warning("revocation for finding %s not claimable (already running or done)", finding_id)
+            return
+        cred = secret.strip()
+        tokens = _credential_tokens(finding)
+        response = _redact(_execute_request(_place_credential(revocation.get("request") or {}, cred, tokens)),
+                           [cred])
+        templates = ai_report.get("request_validators") or [ai_report.get("request_validator") or {}]
+        revalidation = [_redact(_execute_request(_place_credential(t, cred, tokens)), [cred])
+                        for t in templates if isinstance(t, dict)]
+        ai_report["revocation"] = dict(revocation, state="executing", response=response,
+                                       revalidation_requests=templates,
+                                       revalidation_responses=revalidation)
+        self.last_validation["executed"] += 1
+        self.last_validation["revoked"] = self.last_validation.get("revoked", 0) + 1
+
+    def approve_revocation(self, report_uuid: str, finding_id: str, confirm: bool = False):
+        """POST .../findings/<id>/revoke. Returns (status_code, body)."""
+        url = f"{self.base_url}/api/v1/scans/{report_uuid}/findings/{finding_id}/revoke"
+        try:
+            r = self._post_request(url, json={"confirm": bool(confirm)})
+            body = r.json() if r is not None else {}
+            return (r.status_code if r is not None else None), (body or {})
+        except Exception as ex:
+            logging.warning("approve_revocation: %s", ex)
+            return None, {}
+
+    def claim_revocation(self, report_uuid: str, finding_id: str, action_id: str) -> bool:
+        """Claim an approved revocation right before sending it (approved → executing)."""
+        if not action_id:
+            return False
+        url = f"{self.base_url}/api/v1/scans/{report_uuid}/findings/{finding_id}/revoke/claim"
+        try:
+            r = self._post_request(url, json={"action_id": action_id})
+            return r is not None and r.status_code == 200
+        except Exception as ex:
+            logging.warning("claim_revocation: %s", ex)
+            return False
+
     def take_pending_rekey(self, report_uuid: str):
         """Return (and forget) the new key from the last execute_request_validators call."""
         pending = getattr(self, "_pending_rekey", None)
@@ -705,6 +775,9 @@ class Spark1(http_client.HttpClient):
             if is_testable:
                 if finding.get("ai_report", {}).get("response_validator"):
                     ai_report = finding["ai_report"]
+                    revocation = ai_report.get("revocation") or {}
+                    if revocation.get("state") == "approved":
+                        self._run_revocation(report_uuid, finding_id, finding, plaintext(finding_id))
                     if ai_report.get("analysis_requests") and not ai_report.get("analysis_responses"):
                         # Backend phase 3, round 2: run the analysis requests with the secret.
                         cred = plaintext(finding_id)
@@ -717,8 +790,9 @@ class Spark1(http_client.HttpClient):
                             _redact(_execute_request(_place_credential(t, cred, tokens),
                                                      max_body=_ANALYZE_BODY_LIMIT), [cred])
                             for t in ai_report["analysis_requests"] if isinstance(t, dict)]
-                        finding.pop("sensitive_secret", None)
                         self.last_validation["executed"] += 1
+                    if not _secret_still_needed(finding):
+                        finding.pop("sensitive_secret", None)
                     continue
                 if finding_id in original_ciphertext and not plaintext(finding_id):
                     # Key consumed/expired/mismatched: never send ciphertext (or the

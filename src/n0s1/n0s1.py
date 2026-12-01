@@ -192,6 +192,20 @@ def init_argparse() -> argparse.ArgumentParser:
         ),
     )
     parent_parser.add_argument(
+        "--revoke",
+        dest="revoke",
+        action="append",
+        metavar="FINDING_ID",
+        help="With the analyze command: approve revoking the live credential of this finding (repeatable). "
+             "Revocation is permanent; requires --confirm-revoke and a backend with revocation enabled.",
+    )
+    parent_parser.add_argument(
+        "--confirm-revoke",
+        dest="confirm_revoke",
+        action="store_true",
+        help="Confirm the revocations requested with --revoke. Without it, only the warning is shown.",
+    )
+    parent_parser.add_argument(
         "--allow-secret-upload",
         dest="allow_secret_upload",
         action="store_true",
@@ -429,6 +443,8 @@ def main():
     secret_scanner.set(config_file=args.config_file)
     secret_scanner.set(n0s1_token=getattr(args, "n0s1_api_key", None))
     secret_scanner.set(wait=getattr(args, "wait", None))
+    secret_scanner.revoke_findings = list(getattr(args, "revoke", None) or [])
+    secret_scanner.confirm_revoke = bool(getattr(args, "confirm_revoke", False))
     secret_scanner.set(allow_secret_upload=getattr(args, "allow_secret_upload", False))
     secret_scanner.set(report_uuid=getattr(args, "report_uuid", None))
 

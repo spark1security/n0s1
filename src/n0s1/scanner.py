@@ -166,6 +166,8 @@ class SecretScanner():
         self.report_uuid = None
         self.n0s1_token = None
         self.wait = None
+        self.revoke_findings = []
+        self.confirm_revoke = False
         self.allow_secret_upload = False
         self.last_ai_task_state = None
         self.last_next_poll_after = None
@@ -712,20 +714,35 @@ class SecretScanner():
         report_file_path = self.report_file
         local_report = None
 
-        if not report_uuid and report_file_path:
+        if report_file_path and (not report_uuid or os.path.exists(report_file_path)):
+            # Load the local report whenever it exists: without --allow-secret-upload it is
+            # the only place the encrypted secrets live (split custody), also when
+            # --report-uuid is given.
             try:
                 with open(report_file_path) as f:
                     local_report = json.load(f)
-                report_uuid = local_report.get("uuid")
             except Exception as e:
-                self.log_message(f"Failed to read report file: {e}")
-                return "error"
+                if not report_uuid:
+                    self.log_message(f"Failed to read report file: {e}")
+                    return "error"
+                local_report = None
+            if isinstance(local_report, dict) and report_uuid and \
+                    local_report.get("uuid") not in (None, "", report_uuid):
+                self.log_message(f"Report file [{report_file_path}] belongs to report "
+                                 f"[{local_report.get('uuid')}], not [{report_uuid}]; ignoring it.")
+                local_report = None
+            if not report_uuid and isinstance(local_report, dict):
+                report_uuid = local_report.get("uuid")
 
         if not report_uuid and not local_report:
             self.log_message("Provide a report UUID or a report file.")
             return "error"
 
         n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
+
+        if report_uuid and self.revoke_findings:
+            if not self._approve_revocations(n0s1_pro, report_uuid):
+                return "error"
 
         if report_uuid:
             status_data = n0s1_pro.get_scan_status(report_uuid)
@@ -809,6 +826,29 @@ class SecretScanner():
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
 
+    def _approve_revocations(self, n0s1_pro, report_uuid) -> bool:
+        """--revoke FINDING_ID [--confirm-revoke]: approve each revocation on the backend.
+        Without --confirm-revoke only the warning is shown and nothing is approved."""
+        if not self.confirm_revoke:
+            self.log_message("WARNING: " + spark1.REVOKE_WARNING)
+            self.log_message("Nothing was revoked. Re-run with --confirm-revoke to approve: "
+                             + ", ".join(self.revoke_findings))
+            return False
+        ok = True
+        for finding_id in self.revoke_findings:
+            status, body = n0s1_pro.approve_revocation(report_uuid, finding_id, confirm=True)
+            if status == 201:
+                self.log_message(f"Revocation approved for finding [{finding_id}]; it runs on this "
+                                 f"or the next analyze call. {body.get('warning', '')}")
+            elif status == 409:
+                self.log_message(f"Finding [{finding_id}] already has a revocation "
+                                 f"({(body.get('revocation') or {}).get('state')}).")
+            else:
+                ok = False
+                detail = body.get("message") or body.get("reason") or body.get("error") or status
+                self.log_message(f"Revocation not approved for finding [{finding_id}]: {detail}")
+        return ok
+
     def _keep_secrets_local(self, n0s1_pro, report_uuid, local_report, updated_report):
         """Split custody: store the new key on the backend (/rekey) and the new
         ciphertext only in the local report. Returns the local report to save.
@@ -871,6 +911,12 @@ class SecretScanner():
             local_report = spark1._without_secrets(local_report)
             local_report.pop("report_key_version", None)
         merged = _merge_server_fields(local_report, remote_report or {}, n0s1_tasks)
+        # Split custody: drop local ciphertext that no later step needs any more (verdict not
+        # live, analysis done, revocation done / not available). The backend clears the key too.
+        for finding in (merged.get("findings") or {}).values() if isinstance(merged.get("findings"), dict) else []:
+            if isinstance(finding, dict) and finding.get("sensitive_secret") \
+                    and (finding.get("ai_report") or {}).get("verdict") and not spark1._secret_still_needed(finding):
+                finding.pop("sensitive_secret", None)
         tmp_path = f"{report_file_path}.tmp"
         try:
             with open(tmp_path, "w") as f:
