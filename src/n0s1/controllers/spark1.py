@@ -203,6 +203,31 @@ def _inject_cred(req_validator, cred):
 
 _REDACTED = "[REDACTED]"
 
+# Rule path (backend design §4): request templates carry this placeholder exactly
+# where the credential goes, instead of relying on _inject_cred's heuristics.
+_PLACEHOLDER = "{{N0S1_SECRET}}"
+
+
+def _has_placeholder(value) -> bool:
+    if isinstance(value, str):
+        return _PLACEHOLDER in value
+    if isinstance(value, dict):
+        return any(_has_placeholder(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_placeholder(v) for v in value)
+    return False
+
+
+def _fill_placeholder(value, cred: str):
+    """Copy of a request template with the placeholder replaced by the credential."""
+    if isinstance(value, str):
+        return value.replace(_PLACEHOLDER, cred)
+    if isinstance(value, dict):
+        return {k: _fill_placeholder(v, cred) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_fill_placeholder(v, cred) for v in value]
+    return value
+
 
 def _redact(value, secrets):
     """Replace every occurrence of the given secrets in strings inside value."""
@@ -601,12 +626,30 @@ class Spark1(http_client.HttpClient):
                 cred = plaintext(finding_id) or finding.get("mocked_secret", "")
                 if isinstance(cred, str):
                     cred = cred.strip()
-                if cred:
-                    req_validator = _inject_cred(req_validator, cred)
-                resp = _execute_request(req_validator)
-                # The response is uploaded and sent to the AI for the verdict: strip
-                # any echo of the credential (body, headers, error text).
-                resp = _redact(resp, [cred, plaintext(finding_id) or ""])
+                templates = finding.get("ai_report", {}).get("request_validators")
+                if isinstance(templates, list) and templates:
+                    # Rule path: run every request the rule defines, in order (Q4).
+                    responses = []
+                    for template in templates:
+                        if not isinstance(template, dict):
+                            continue
+                        if _has_placeholder(template):
+                            request_ = _fill_placeholder(template, cred or "")
+                        else:
+                            request_ = _inject_cred(template, cred) if cred else template
+                        responses.append(_redact(_execute_request(request_),
+                                                 [cred, plaintext(finding_id) or ""]))
+                        del request_
+                    finding["ai_report"]["response_validators"] = responses
+                    resp = responses[0] if responses else {
+                        "status_code": None, "headers": {}, "body": "", "error": "no request to run"}
+                else:
+                    if cred:
+                        req_validator = _inject_cred(req_validator, cred)
+                    resp = _execute_request(req_validator)
+                    # The response is uploaded and sent to the AI for the verdict: strip
+                    # any echo of the credential (body, headers, error text).
+                    resp = _redact(resp, [cred, plaintext(finding_id) or ""])
             else:
                 resp = {
                     "status_code": 503,
