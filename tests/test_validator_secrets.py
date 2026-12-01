@@ -63,12 +63,15 @@ class ValidatorSecretsTest(unittest.TestCase):
 
     def test_untested_findings_are_reencrypted_under_a_new_key(self):
         out = self._run()
-        for fid in ("no_validator", "already_done"):
-            self.assertNotEqual(out["findings"][fid]["sensitive_secret"], self.ciphertext[fid])
+        self.assertNotEqual(out["findings"]["no_validator"]["sensitive_secret"], self.ciphertext["no_validator"])
         decrypted = self._decrypt_with_pending_key(out)["findings"]
-        for fid in ("no_validator", "already_done"):
-            self.assertEqual(decrypted[fid]["sensitive_secret"], self.plain[fid])
-        self.assertEqual(self.client.last_validation["reencrypted"], 2)
+        self.assertEqual(decrypted["no_validator"]["sensitive_secret"], self.plain["no_validator"])
+        self.assertEqual(self.client.last_validation["reencrypted"], 1)
+
+    def test_already_tested_secret_is_dropped(self):
+        # Validated in an earlier call and its rule has no call-based analyze: no longer needed.
+        out = self._run()
+        self.assertNotIn("sensitive_secret", out["findings"]["already_done"])
 
     def test_new_key_is_not_in_the_report(self):
         out = self._run()

@@ -279,6 +279,32 @@ def _credential_tokens(finding: dict):
     return tokens
 
 
+_HTTP_CALL = re.compile(r"\bhttp\.(get|post|put|patch|delete|head)\s*\(")
+
+
+def _analysis_needs_secret(finding: dict) -> bool:
+    """Backend phase 3: the rule's `analyze` makes HTTP calls with the credential."""
+    analyze = ((finding.get("details") or {}).get("matched_regex_config") or {}).get("analyze")
+    return isinstance(analyze, str) and bool(_HTTP_CALL.search(analyze))
+
+
+def _secret_still_needed(finding: dict) -> bool:
+    """Keep (re-encrypt) the secret only while a later step needs it: validation not run
+    yet, or a call-based analysis that may still run (backend design §8)."""
+    ai_report = finding.get("ai_report") or {}
+    if not ai_report.get("response_validator"):
+        return True
+    if not _analysis_needs_secret(finding):
+        return False
+    if ai_report.get("analysis_responses") or ai_report.get("analysis") \
+            or ai_report.get("analysis_state") in ("done", "skipped"):
+        return False
+    verdict = ai_report.get("verdict")
+    if verdict is None:
+        return True                         # verdict pending: the credential may be live
+    return verdict.get("rule_result") == "valid" and bool(ai_report.get("analysis_requests"))
+
+
 def _place_credential(request_: dict, cred: str, tokens):
     """Replace the tokens exactly when present; otherwise guess with _inject_cred."""
     if _contains_any(request_, tokens):
@@ -678,6 +704,21 @@ class Spark1(http_client.HttpClient):
             is_testable = req_validator.get("testable", False)
             if is_testable:
                 if finding.get("ai_report", {}).get("response_validator"):
+                    ai_report = finding["ai_report"]
+                    if ai_report.get("analysis_requests") and not ai_report.get("analysis_responses"):
+                        # Backend phase 3, round 2: run the analysis requests with the secret.
+                        cred = plaintext(finding_id)
+                        if not cred:
+                            self.last_validation["skipped_no_key"] += 1
+                            continue
+                        cred = cred.strip()
+                        tokens = _credential_tokens(finding)
+                        ai_report["analysis_responses"] = [
+                            _redact(_execute_request(_place_credential(t, cred, tokens),
+                                                     max_body=_ANALYZE_BODY_LIMIT), [cred])
+                            for t in ai_report["analysis_requests"] if isinstance(t, dict)]
+                        finding.pop("sensitive_secret", None)
+                        self.last_validation["executed"] += 1
                     continue
                 if finding_id in original_ciphertext and not plaintext(finding_id):
                     # Key consumed/expired/mismatched: never send ciphertext (or the
@@ -718,27 +759,29 @@ class Spark1(http_client.HttpClient):
                     "error": "request_not_submitted",
                 }
             finding.setdefault("ai_report", {})["response_validator"] = resp
-            finding.pop("sensitive_secret", None)
+            if not _secret_still_needed(finding):
+                finding.pop("sensitive_secret", None)
             self.last_validation["executed"] += 1
 
         # Re-encrypt the secrets still needed by a later call under a NEW one-time
         # key. The key is sent with the upload (upload_responses) and stored by the
         # backend together with the report; it never goes into the report itself.
         still_needed = {fid: plaintext(fid) for fid, f in findings.items()
-                        if f.get("sensitive_secret") and plaintext(fid)}
+                        if f.get("sensitive_secret") and plaintext(fid) and _secret_still_needed(f)}
         if still_needed:
             subset = {"findings": {fid: {"sensitive_secret": p} for fid, p in still_needed.items()}}
             encrypted, raw_key = encrypt_sensitive_report(subset)
             for fid in still_needed:
                 findings[fid]["sensitive_secret"] = encrypted["findings"][fid]["sensitive_secret"]
-            # Ciphertext we couldn't decrypt is under the old key, which the rekey
-            # replaces: it could never be decrypted again, so drop it.
-            for fid, f in findings.items():
-                if f.get("sensitive_secret") and fid not in still_needed:
-                    f.pop("sensitive_secret", None)
             self._pending_rekey = (report_uuid, base64.b64encode(raw_key).decode())
             self.last_validation["reencrypted"] = len(still_needed)
             del raw_key, encrypted, subset
+        if key or still_needed:
+            # This call used the one-time key: any other ciphertext is under that consumed
+            # key (or the old key the rekey replaces) and can never be decrypted: drop it.
+            for fid, f in findings.items():
+                if f.get("sensitive_secret") and fid not in still_needed:
+                    f.pop("sensitive_secret", None)
         del key
         del cred
         del still_needed

@@ -751,13 +751,13 @@ class SecretScanner():
                 if not target_report or backend_custody:
                     target_report = remote_report
                 else:
-                    # Insert ["ai_report"] in target_report report if missing
+                    # ai_report is server-owned: always take the backend's copy, so later
+                    # rounds (e.g. analysis requests) reach the local report too.
                     findings = target_report.get("findings", {})
                     for f in findings:
-                        if "ai_report" not in target_report["findings"][f]:
-                            if f in remote_report.get("findings", {}):
-                                if "ai_report" in remote_report["findings"][f]:
-                                    target_report["findings"][f]["ai_report"] = remote_report["findings"][f]["ai_report"]
+                        if "ai_report" in remote_report.get("findings", {}).get(f, {}):
+                            target_report["findings"][f]["ai_report"] = copy.deepcopy(
+                                remote_report["findings"][f]["ai_report"])
 
                 if "uuid" not in target_report or not target_report["uuid"] or len(str(target_report["uuid"])) <= 0:
                     target_report["uuid"] = report_uuid
