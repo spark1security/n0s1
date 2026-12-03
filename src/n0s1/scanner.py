@@ -1068,40 +1068,91 @@ def _safe_re_search(regex_str, text):
     return m
 
 
+def _safe_re_finditer(regex_str, text):
+    try:
+        return re.finditer(regex_str, text)
+    except Exception:
+        try:
+            return re.finditer(regex_str.replace("(?i)", ""), text, re.IGNORECASE)
+        except Exception as e:
+            if DEBUG:
+                log_message(str(e))
+    return iter(())
+
+
+def _first_overlapping_match(regex_str, text, begin, end):
+    """Return the first match of regex_str whose span overlaps [begin, end), or None."""
+    for m in _safe_re_finditer(regex_str, text):
+        if m.start() >= end:
+            break
+        if m.end() > begin and m.end() > m.start():
+            return m
+    return None
+
+
+def _token_span(match, rule):
+    """Span of the secret itself: the rule's secretGroup, else its first non-empty group, else the
+    whole match. Rules like generic-api-key also match the surrounding `key = "..."` text, so the
+    whole match would overstate how much of the token they capture."""
+    group = rule.get("secretGroup")
+    if isinstance(group, int) and 0 < group <= len(match.groups()) and match.group(group):
+        return match.span(group)
+    for i, g in enumerate(match.groups(), start=1):
+        if g:
+            return match.span(i)
+    return match.span()
+
+
 def match_regex(regex_config, text):
+    """Find the leaked secret in text.
+
+    The first rule (in file order) that matches decides which secret is reported. Later rules
+    are still checked, but only for matches overlapping that secret: a match whose token span
+    strictly contains the current one (and whose whole match is longer) replaces it, so a rule listed earlier (e.g.
+    gitlab-pat, 20 chars) does not truncate a longer token that a more specific rule (e.g.
+    gitlab-pat-routable-versioned) captures in full. Ties keep the earlier rule.
+    """
     global_allowlist = regex_config.get("allowlist", {})
     global_allowlist_regexes = global_allowlist.get("regexes", [])
     global_stopwords = global_allowlist.get("stopwords", [])
 
+    best_rule, best_begin, best_end, best_token = None, None, None, None
     for c in regex_config["rules"]:
         regex_str = _normalize_regex(c["regex"])
-        mock_secret = c.get("example", "<REDACTED>")
-        if m := _safe_re_search(regex_str, text):
-            per_rule_regexes = [r for al in c.get("allowlists", []) for r in al.get("regexes", [])]
-            pattern_allowed = (
-                _text_matches_any_regex(text, per_rule_regexes) or
-                _text_matches_any_regex(text, global_allowlist_regexes)
-            )
-            if pattern_allowed:
-                continue
-            begin = m.regs[0][0]
-            end = m.regs[0][1]
-            matched_text = text[begin:end]
-            for stopword in global_stopwords:
-                if stopword.lower() in matched_text.lower():
-                    pattern_allowed = True
-                    break
-            if pattern_allowed:
-                continue
-            mocked_text = text.replace(matched_text, mock_secret)
-            if len(mocked_text) > 10000 or mocked_text.lower().find(matched_text.lower()) >= 0:
-                mocked_text, snippet_text = _sanitize_text(text, begin, end, mock_secret)
-            sanitized_text, snippet_text = _sanitize_text(text, begin, end)
-            tmp = text[:begin]
-            lines = tmp.split("\n")
-            line_number = len(lines)
-            return c, matched_text, sanitized_text, mocked_text, snippet_text, line_number
-    return None, None, None, None, None, None
+        if best_rule is None:
+            m = _safe_re_search(regex_str, text)
+        else:
+            m = _first_overlapping_match(regex_str, text, best_token[0], best_token[1])
+        if not m:
+            continue
+        begin, end = m.span()
+        token = _token_span(m, c)
+        if best_rule is not None and not (
+                token[0] <= best_token[0] and token[1] >= best_token[1] and
+                (token[1] - token[0]) > (best_token[1] - best_token[0]) and
+                (end - begin) > (best_end - best_begin)):
+            continue
+        per_rule_regexes = [r for al in c.get("allowlists", []) for r in al.get("regexes", [])]
+        if (_text_matches_any_regex(text, per_rule_regexes) or
+                _text_matches_any_regex(text, global_allowlist_regexes)):
+            continue
+        matched_text = text[begin:end]
+        if any(stopword.lower() in matched_text.lower() for stopword in global_stopwords):
+            continue
+        best_rule, best_begin, best_end, best_token = c, begin, end, token
+
+    if best_rule is None:
+        return None, None, None, None, None, None
+
+    c, begin, end = best_rule, best_begin, best_end
+    mock_secret = c.get("example", "<REDACTED>")
+    matched_text = text[begin:end]
+    mocked_text = text.replace(matched_text, mock_secret)
+    if len(mocked_text) > 10000 or mocked_text.lower().find(matched_text.lower()) >= 0:
+        mocked_text, snippet_text = _sanitize_text(text, begin, end, mock_secret)
+    sanitized_text, snippet_text = _sanitize_text(text, begin, end)
+    line_number = len(text[:begin].split("\n"))
+    return c, matched_text, sanitized_text, mocked_text, snippet_text, line_number
 
 
 def scan_text(regex_config, text):
