@@ -471,6 +471,38 @@ class SecretScanner():
         return {}
 
     def report_leaked_secret(self, scan_text_result):
+        return self.report_leaked_secrets([scan_text_result])
+
+    def report_leaked_secrets(self, scan_text_results):
+        """Record every finding of one scanned text, then post a single comment listing them all."""
+        if not scan_text_results:
+            return True
+        finding_infos = [self._record_finding(result) for result in scan_text_results]
+        first = scan_text_results[0]
+        post_comment = first.get("scan_arguments", {}).get("post_comment", False)
+        if post_comment:
+            issue_id = first.get("ticket_data", {}).get("issue_id", "")
+            url = first.get("ticket_data", {}).get("url", "")
+            comment_template = self.cfg.get("comment_params", {}).get("message_template", "")
+            bot_name = self.cfg.get("comment_params", {}).get("bot_name", "bot")
+            secret_manager = first.get("scan_arguments", {}).get("secret_manager", "")
+            contact_help = first.get("scan_arguments", {}).get("contact_help", "")
+            label = first.get("scan_arguments", {}).get("label", "")
+            format_variables = ["finding_info", "bot_name", "secret_manager", "contact_help", "label"]
+            for variable in format_variables:
+                if comment_template.find(variable) == -1:
+                    comment_template += f"\n{variable}: {{{variable}}}"
+            comment = comment_template.format(finding_info="\n\n".join(finding_infos), bot_name=bot_name,
+                                              secret_manager=secret_manager,
+                                              contact_help=contact_help, label=label)
+            if self.controller.get_name().lower() == "Slack".lower():
+                comment = comment + f"\nLeak source: {url}"
+
+            return self.controller.post_comment(issue_id, comment)
+        return True
+
+    def _record_finding(self, scan_text_result):
+        """Log one finding and add it to the reports; return its finding_info text for the comment."""
         snippet_text = scan_text_result.get("snippet_text", "")
         sanitized_secret = scan_text_result.get("sanitized_secret", "")
         mocked_secret = scan_text_result.get("mocked_secret", "")
@@ -481,8 +513,6 @@ class SecretScanner():
         platform = scan_text_result.get("ticket_data", {}).get("platform", "")
         field = scan_text_result.get("ticket_data", {}).get("field", "")
         url = scan_text_result.get("ticket_data", {}).get("url", "")
-        issue_id = scan_text_result.get("ticket_data", {}).get("issue_id", "")
-        post_comment = scan_text_result.get("scan_arguments", {}).get("post_comment", False)
         show_matched_secret_on_logs = scan_text_result.get("scan_arguments", {}).get("show_matched_secret_on_logs",
                                                                                      False)
         line_number = scan_text_result.get("line_number", -1)
@@ -530,24 +560,7 @@ class SecretScanner():
                 self.report_sensitive_json["findings"] = {}
             self.report_sensitive_json["findings"][finding_id] = json.loads(json.dumps(new_finding))
             self.report_sensitive_json["findings"][finding_id]["sensitive_secret"] = scan_text_result.get("secret", "")
-        if post_comment:
-            comment_template = self.cfg.get("comment_params", {}).get("message_template", "")
-            bot_name = self.cfg.get("comment_params", {}).get("bot_name", "bot")
-            secret_manager = scan_text_result.get("scan_arguments", {}).get("secret_manager", "")
-            contact_help = scan_text_result.get("scan_arguments", {}).get("contact_help", "")
-            label = scan_text_result.get("scan_arguments", {}).get("label", "")
-            format_variables = ["finding_info", "bot_name", "secret_manager", "contact_help", "label"]
-            for variable in format_variables:
-                if comment_template.find(variable) == -1:
-                    comment_template += f"\n{variable}: {{{variable}}}"
-            comment = comment_template.format(finding_info=finding_info, bot_name=bot_name,
-                                              secret_manager=secret_manager,
-                                              contact_help=contact_help, label=label)
-            if self.controller.get_name().lower() == "Slack".lower():
-                comment = comment + f"\nLeak source: {url}"
-
-            return self.controller.post_comment(issue_id, comment)
-        return True
+        return finding_info
 
     def get_scope_config(self):
         scope_config = None
@@ -971,22 +984,23 @@ class SecretScanner():
     def scan_text_and_report_leaks(self, data, name, regex_config, scan_arguments, ticket):
         if data:
             self.raw_chars_scanned += len(data)
-        secret_found, scan_text_result = scan_text(regex_config, data)
+        scan_text_results = scan_text_all(regex_config, data)
+        if not scan_text_results:
+            return
 
-        if secret_found:
-            is_file_scan = (ticket.get("ticket", {}).get("file", {}).get("name", "").lower() == "file".lower())
-            if is_file_scan:
-                file_with_leak = ticket.get("url", "")
-                global_allowlist_paths = regex_config.get("allowlist", {}).get("paths", [])
-                if _text_matches_any_regex(file_with_leak, global_allowlist_paths):
-                    secret_found = False
+        is_file_scan = (ticket.get("ticket", {}).get("file", {}).get("name", "").lower() == "file".lower())
+        if is_file_scan:
+            file_with_leak = ticket.get("url", "")
+            global_allowlist_paths = regex_config.get("allowlist", {}).get("paths", [])
+            if _text_matches_any_regex(file_with_leak, global_allowlist_paths):
+                return
 
-        scan_text_result["ticket_data"] = ticket
-        scan_text_result["ticket_data"]["field"] = name
-        scan_text_result["ticket_data"]["platform"] = self.controller.get_name()
-        scan_text_result["scan_arguments"] = scan_arguments
-        if secret_found:
-            self.report_leaked_secret(scan_text_result)
+        ticket["field"] = name
+        ticket["platform"] = self.controller.get_name()
+        for scan_text_result in scan_text_results:
+            scan_text_result["ticket_data"] = ticket
+            scan_text_result["scan_arguments"] = scan_arguments
+        self.report_leaked_secrets(scan_text_results)
 
 
 def log_message(message, level=logging.INFO):
@@ -1009,22 +1023,6 @@ def log_message(message, level=logging.INFO):
             if f.tell() == 0:
                 f.write("Debug logging message for n0s1\n")
             f.write(f"{message}\n")
-
-
-def _sanitize_text(text, begin, end, mock_text=None):
-    chunk = 20
-    if mock_text:
-        chunk *= 100
-    text_len = len(text)
-    s_begin = max(begin - chunk, 0)
-    s_end = min(end + chunk, text_len)
-    snippet_text = text[s_begin:s_end]
-    if mock_text:
-        sanitized_text = f"{text[s_begin:begin]}{mock_text}{text[end:s_end]}"
-    else:
-        sanitized_text = f"{text[s_begin:begin]}<REDACTED>{text[end:s_end]}"
-
-    return sanitized_text, snippet_text
 
 
 def _sha1_hash(to_hash):
@@ -1080,16 +1078,6 @@ def _safe_re_finditer(regex_str, text):
     return iter(())
 
 
-def _first_overlapping_match(regex_str, text, begin, end):
-    """Return the first match of regex_str whose span overlaps [begin, end), or None."""
-    for m in _safe_re_finditer(regex_str, text):
-        if m.start() >= end:
-            break
-        if m.end() > begin and m.end() > m.start():
-            return m
-    return None
-
-
 def _token_span(match, rule):
     """Span of the secret itself: the rule's secretGroup, else its first non-empty group, else the
     whole match. Rules like generic-api-key also match the surrounding `key = "..."` text, so the
@@ -1103,71 +1091,137 @@ def _token_span(match, rule):
     return match.span()
 
 
-def match_regex(regex_config, text):
-    """Find the leaked secret in text.
+def _spans_overlap(a, b):
+    return a[0] < b[1] and b[0] < a[1]
 
-    The first rule (in file order) that matches decides which secret is reported. Later rules
-    are still checked, but only for matches overlapping that secret: a match whose token span
-    strictly contains the current one (and whose whole match is longer) replaces it, so a rule listed earlier (e.g.
-    gitlab-pat, 20 chars) does not truncate a longer token that a more specific rule (e.g.
-    gitlab-pat-routable-versioned) captures in full. Ties keep the earlier rule.
+
+def _overlaps(candidate, selected):
+    """A match overlaps a selected secret when either one's whole match touches the other's token."""
+    return (_spans_overlap(candidate["span"], selected["token"]) or
+            _spans_overlap(selected["span"], candidate["token"]))
+
+
+def _beats(candidate, selected):
+    """candidate captures the selected token plus more, and its whole match is longer."""
+    (tb, te), (sb, se) = candidate["token"], selected["token"]
+    (cb, ce), (wb, we) = candidate["span"], selected["span"]
+    return tb <= sb and te >= se and (te - tb) > (se - sb) and (ce - cb) > (we - wb)
+
+
+def _find_secret_matches(regex_config, text):
+    """Every secret in text, as {"rule", "span", "token"} dicts ordered by position.
+
+    Rules run in file order and each one is matched across the whole text. Matches that overlap
+    collapse into a single secret: the earlier rule keeps it unless a later rule's match captures
+    the same token plus more and its whole match is longer (so gitlab-pat, glpat- plus 20 chars,
+    does not truncate a token gitlab-pat-routable-versioned captures in full, while generic-api-key
+    does not take over a token only because it also matches the `key: ` text around it).
     """
     global_allowlist = regex_config.get("allowlist", {})
-    global_allowlist_regexes = global_allowlist.get("regexes", [])
-    global_stopwords = global_allowlist.get("stopwords", [])
+    if _text_matches_any_regex(text, global_allowlist.get("regexes", [])):
+        return []
+    global_stopwords = [s.lower() for s in global_allowlist.get("stopwords", [])]
 
-    best_rule, best_begin, best_end, best_token = None, None, None, None
+    selected = []
     for c in regex_config["rules"]:
-        regex_str = _normalize_regex(c["regex"])
-        if best_rule is None:
-            m = _safe_re_search(regex_str, text)
-        else:
-            m = _first_overlapping_match(regex_str, text, best_token[0], best_token[1])
-        if not m:
-            continue
-        begin, end = m.span()
-        token = _token_span(m, c)
-        if best_rule is not None and not (
-                token[0] <= best_token[0] and token[1] >= best_token[1] and
-                (token[1] - token[0]) > (best_token[1] - best_token[0]) and
-                (end - begin) > (best_end - best_begin)):
-            continue
         per_rule_regexes = [r for al in c.get("allowlists", []) for r in al.get("regexes", [])]
-        if (_text_matches_any_regex(text, per_rule_regexes) or
-                _text_matches_any_regex(text, global_allowlist_regexes)):
-            continue
-        matched_text = text[begin:end]
-        if any(stopword.lower() in matched_text.lower() for stopword in global_stopwords):
-            continue
-        best_rule, best_begin, best_end, best_token = c, begin, end, token
+        rule_allowed = None  # evaluated lazily: only rules that match pay for their allowlist
+        for m in _safe_re_finditer(_normalize_regex(c["regex"]), text):
+            if m.end() == m.start():
+                continue
+            if rule_allowed is None:
+                rule_allowed = _text_matches_any_regex(text, per_rule_regexes)
+            if rule_allowed:
+                break
+            matched_text = m.group(0).lower()
+            if any(stopword in matched_text for stopword in global_stopwords):
+                continue
+            candidate = {"rule": c, "span": m.span(), "token": _token_span(m, c)}
+            overlapping = [s for s in selected if _overlaps(candidate, s)]
+            if overlapping and not all(_beats(candidate, s) for s in overlapping):
+                continue
+            selected = [s for s in selected if s not in overlapping] + [candidate]
+    return sorted(selected, key=lambda s: s["span"])
 
-    if best_rule is None:
+
+def _replace_spans(text, matches, replacement_for):
+    """Replace each match's span in text; return the new text and each match's new span."""
+    parts, new_spans, pos, out_len = [], [], 0, 0
+    for match in matches:
+        begin, end = match["span"]
+        begin, end = max(begin, pos), max(end, pos)  # whole matches of separate secrets may touch
+        parts.append(text[pos:begin])
+        out_len += begin - pos
+        replacement = replacement_for(match)
+        parts.append(replacement)
+        new_spans.append((out_len, out_len + len(replacement)))
+        out_len += len(replacement)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts), new_spans
+
+
+def match_all_regex(regex_config, text):
+    """Every leaked secret in text, ordered by position, one dict per distinct secret value.
+
+    The masked (mocked_secret) and redacted (sanitized_secret) texts of each finding hide every
+    secret found in the text, not only the finding's own, so no other secret leaks through them.
+    """
+    matches = _find_secret_matches(regex_config, text)
+    if not matches:
+        return []
+
+    mocked_all, mocked_spans = _replace_spans(
+        text, matches, lambda m: m["rule"].get("example", "<REDACTED>"))
+    redacted_all, redacted_spans = _replace_spans(text, matches, lambda m: "<REDACTED>")
+
+    results, seen = [], set()
+    for match, mocked_span, redacted_span in zip(matches, mocked_spans, redacted_spans):
+        begin, end = match["span"]
+        secret = text[begin:end]
+        if secret in seen:
+            continue
+        seen.add(secret)
+        mocked_text = mocked_all
+        if len(mocked_text) > 10000 or secret.lower() in mocked_text.lower():
+            chunk = 2000
+            mocked_text = mocked_all[max(mocked_span[0] - chunk, 0):mocked_span[1] + chunk]
+        chunk = 20
+        sanitized_text = redacted_all[max(redacted_span[0] - chunk, 0):redacted_span[1] + chunk]
+        snippet_text = text[max(begin - chunk, 0):end + chunk]
+        line_number = len(text[:begin].split("\n"))
+        results.append({"matched_regex_config": match["rule"], "secret": secret,
+                        "sanitized_secret": sanitized_text, "mocked_secret": mocked_text,
+                        "snippet_text": snippet_text, "line_number": line_number})
+    return results
+
+
+def match_regex(regex_config, text):
+    """The first leaked secret in text (see match_all_regex), as a tuple:
+    (rule, secret, sanitized_text, mocked_text, snippet_text, line_number)."""
+    results = match_all_regex(regex_config, text)
+    if not results:
         return None, None, None, None, None, None
-
-    c, begin, end = best_rule, best_begin, best_end
-    mock_secret = c.get("example", "<REDACTED>")
-    matched_text = text[begin:end]
-    mocked_text = text.replace(matched_text, mock_secret)
-    if len(mocked_text) > 10000 or mocked_text.lower().find(matched_text.lower()) >= 0:
-        mocked_text, snippet_text = _sanitize_text(text, begin, end, mock_secret)
-    sanitized_text, snippet_text = _sanitize_text(text, begin, end)
-    line_number = len(text[:begin].split("\n"))
-    return c, matched_text, sanitized_text, mocked_text, snippet_text, line_number
+    r = results[0]
+    return (r["matched_regex_config"], r["secret"], r["sanitized_secret"], r["mocked_secret"],
+            r["snippet_text"], r["line_number"])
 
 
-def scan_text(regex_config, text):
-    global DEBUG
-    match = False
-    scan_text_result = {}
+def scan_text_all(regex_config, text):
+    """All leaked secrets in text as a list of scan_text_result dicts (empty when none)."""
     try:
-        matched_regex_config, secret, sanitized_secret, mocked_secret, snippet_text, line_number = match_regex(regex_config, str(text))
-        scan_text_result = {"matched_regex_config": matched_regex_config, "secret": secret, "sanitized_secret": sanitized_secret,
-                            "mocked_secret": mocked_secret, "snippet_text": snippet_text, "line_number": line_number}
-        if matched_regex_config:
-            match = True
+        return match_all_regex(regex_config, str(text))
     except Exception as e:
         if DEBUG:
             log_message(str(e), level=logging.WARNING)
-    return match, scan_text_result
+    return []
+
+
+def scan_text(regex_config, text):
+    results = scan_text_all(regex_config, text)
+    if results:
+        return True, results[0]
+    return False, {"matched_regex_config": None, "secret": None, "sanitized_secret": None,
+                   "mocked_secret": None, "snippet_text": None, "line_number": None}
 
 
