@@ -139,6 +139,8 @@ scanner.SecretScanner(
     n0s1_token=None,                # str: n0s1 API key; overrides N0S1_TOKEN env var
     wait=None,                      # int: minutes to block waiting for AI analysis (scan + --ai-analysis)
     allow_secret_upload=False,      # bool: upload encrypted secrets to n0s1 backend (default: False)
+    revoke=None,                    # str | list[str]: finding IDs whose live credential analyze() approves revoking
+    confirm_revoke=False,           # bool: confirm the revocations in `revoke`; without it only the warning is logged
 )
 ```
 
@@ -217,16 +219,31 @@ status = scanner_instance.analyze()
 
 | Return value | Meaning |
 |---|---|
-| `"complete"` | Analysis finished; report file updated |
+| `"complete"` | Analysis finished |
 | `"submitted"` | First submission accepted; backend is queuing |
 | `"pending"` / `"pending_step1_batch"` / `"pending_verdict"` | Backend still processing — call again later |
 | `"failed"` | Unrecoverable AI analysis failure |
-| `"error"` | Misconfiguration or HTTP error |
+| `"error"` | Misconfiguration or HTTP error, or no finding could be validated because the one-time report key was already used or expired (run a new scan) |
+| `"skipped"` | The backend is in a state this client has nothing to do for |
 
 Re-call on any pending status until `"complete"` is returned.
 
+Every call rewrites `report_file` (atomically) with the backend's current view: `n0s1_tasks` for the report and `ai_report`, `leak_status` and `leak_reason` for each finding. Data that exists only locally is kept and plaintext secrets are never written. When `report_file` exists it is loaded even if `report_uuid` is also given (and ignored if its `uuid` belongs to another report). Without `allow_secret_upload` the encrypted secrets live only in that file, so pass both `report_uuid` and `report_file`.
+
+**Revoking a live credential.** When the analysis finds a credential that still works and its rule supports revocation, approve it by finding ID. Revocation is permanent. Without `confirm_revoke=True`, `analyze()` only logs the warning, approves nothing and returns `"error"`.
+
+```python
+analyzer = scanner.SecretScanner(
+    report_uuid="abc-123",
+    report_file="n0s1_report.json",
+    n0s1_token=os.getenv("N0S1_TOKEN"),
+)
+analyzer.set(revoke=["<finding-id>"], confirm_revoke=True)
+status = analyzer.analyze()  # approves, then runs the revocation on this or the next call
+```
+
 #### `analyze_blocking(wait_minutes, poll_interval=30)`
-Convenience wrapper around `analyze()` that polls internally until a terminal state or timeout. Useful in scripts and pipelines that cannot implement their own retry loop.
+Convenience wrapper around `analyze()` that polls internally until a terminal state or timeout. Useful in scripts and pipelines that cannot implement their own retry loop. It waits as long as the backend suggests between calls (minimum 5 seconds) and keeps polling while the backend reports the analysis as queued or running; `poll_interval` is used only with older backends that don't publish that information.
 
 ```python
 analyzer = scanner.SecretScanner(
@@ -455,7 +472,7 @@ scanner_instance = scanner.SecretScanner(
 result = scanner_instance.scan()
 ```
 
-You can also call `scan_text` directly against the low-level API if you want to verify that an allowlist entry works before running a full scan:
+You can also call the low-level matching API directly to verify that an allowlist entry works before running a full scan:
 
 ```python
 import n0s1.scanner as scanner
@@ -464,19 +481,27 @@ import yaml
 with open("my-regex.yaml") as f:
     regex_config = yaml.safe_load(f)
 
-# Should return (False, {}) — suppressed by allowlist
-matched, result = scanner.scan_text(regex_config, "changeme")
-print("suppressed:", not matched)
+# Every secret in the text, one dict per secret (empty list when nothing matches)
+results = scanner.scan_text_all(regex_config, "changeme")
+print("suppressed:", results == [])
+
+for r in scanner.scan_text_all(regex_config, "token: glpat-..."):
+    print(r["matched_regex_config"]["id"], r["line_number"], r["sanitized_secret"])
 ```
+
+Each result has `matched_regex_config` (the rule), `secret`, `sanitized_secret` (a short window around the secret with every secret replaced by `<REDACTED>`), `mocked_secret` (the text with every secret replaced by its rule's `example`), `snippet_text` and `line_number`. `scan_text(regex_config, text)` returns `(matched, result)` for the first secret only.
 
 ### Custom Regex Patterns
 
+Custom regex files use the same format as the default `regex.yaml`: a `rules` list with `id`, `regex` and, recommended, `description` and `example` (a fake value the rule matches; it replaces the real secret in the masked text sent for AI analysis). See [Using Custom Regex Patterns](USER_MANUAL.md#using-custom-regex-patterns) for every key.
+
 ```python
-# Create custom regex file (custom_patterns.yaml)
-# patterns:
-#   - name: "Company API Key"
-#     regex: "COMP-[A-Z0-9]{32}"
-#     severity: "high"
+# custom_patterns.yaml
+# rules:
+#   - id: company-api-key
+#     description: Company API key
+#     regex: COMP-[A-Z0-9]{32}
+#     example: COMP-0123456789ABCDEFGHIJKLMNOPQRSTUV
 
 scanner_instance = scanner.SecretScanner(
     target="jira_scan",
@@ -550,22 +575,15 @@ print(f"Scanner: {tool_info.get('name')} v{tool_info.get('version')}")
 scan_date = result.get("scan_date", {})
 print(f"Scan date: {scan_date.get('date_utc')}")
 
-# Process findings
+# Process findings: one finding per secret (a field holding several secrets yields several findings)
 findings = result.get("findings", {})
 print(f"Total findings: {len(findings)}")
 
 for finding_id, finding in findings.items():
-    ticket_data = finding.get("ticket_data", {})
-    issue_id = ticket_data.get("issue_id")
-    url = ticket_data.get("url")
-    field = ticket_data.get("field")
-
-    matches = finding.get("matches", [])
-    for match in matches:
-        pattern_name = match.get("pattern_name")
-        sanitized = match.get("sanitized_secret")
-        print(f"Found {pattern_name} in {issue_id} ({field}): {sanitized}")
-        print(f"  URL: {url}")
+    details = finding.get("details", {})
+    rule_id = details.get("matched_regex_config", {}).get("id")
+    field = details.get("ticket_field")
+    print(f"Found {rule_id} in {finding['url']} ({field}): {finding['secret']}")
 ```
 
 ### Auto-Comment on Findings
@@ -583,7 +601,7 @@ scanner_instance = scanner.SecretScanner(
 )
 
 result = scanner_instance.scan()
-# Will automatically post warning comments on tickets with secrets
+# Posts one warning comment per scanned field with secrets, listing every secret found in it
 ```
 
 ### Scoped Scanning with Map Files
@@ -684,7 +702,7 @@ scanner_instance = scanner.SecretScanner(
 result = scanner_instance.scan()
 report_uuid = result.get("uuid")
 
-# Step 2: wait for completion (polls every 30 s, up to 10 minutes)
+# Step 2: wait for completion (polls at the backend's pace, up to 10 minutes)
 analyzer = scanner.SecretScanner(
     report_uuid=report_uuid,
     report_file="report.json",
@@ -908,7 +926,7 @@ The `scan()` method returns a dictionary with the following structure:
 {
     "tool": {
         "name": "n0s1",
-        "version": "1.1.0",
+        "version": "1.2.8",
         "author": "Spark 1 Security"
     },
     "scan_date": {
@@ -918,23 +936,25 @@ The `scan()` method returns a dictionary with the following structure:
     "regex_config": {
         # Regex patterns used for scanning
     },
+    "uuid": "3f8a1b2c-...",           # report UUID (Professional mode)
+    "raw_chars_scanned": 123456,
     "findings": {
-        "finding_id_1": {
-            "ticket_data": {
-                "issue_id": "PROJ-123",
-                "url": "https://...",
-                "platform": "jira_scan",
-                "field": "description"
+        "<finding_id>": {             # one entry per secret
+            "id": "<finding_id>",
+            "url": "https://.../PROJ-123",   # "#L<line>" appended for GitHub, GitLab and local files
+            "secret": "...<REDACTED>...",    # redacted context; the raw snippet only with show_matched_secret_on_logs
+            "mocked_secret": "...",          # text with every secret replaced by its rule's example
+            "details": {
+                "matched_regex_config": {"id": "aws-access-token", "description": "...", "regex": "..."},
+                "platform": "Jira",
+                "ticket_field": "description"
             },
-            "matches": [
-                {
-                    "pattern_name": "AWS Access Key",
-                    "sanitized_secret": "AKIA****",
-                    "line_number": 5
-                }
-            ]
+            # Added by AI analysis (server-owned, kept in sync by analyze()):
+            "ai_report": {"verdict": {"leak_status": "...", "leak_reason": "..."}, ...}
         }
-    }
+    },
+    # Added by AI analysis:
+    "n0s1_tasks": {...}               # backend task state, used to decide whether to call analyze() again
 }
 ```
 
@@ -973,6 +993,8 @@ The `scan()` method returns a dictionary with the following structure:
 | `n0s1_token`                  | str | None | n0s1 API key; overrides `N0S1_TOKEN` env var |
 | `wait`                        | int | None | Minutes to block waiting for AI analysis when used with `ai_analysis=True` |
 | `allow_secret_upload`         | bool | False | Upload encrypted secrets to the n0s1 backend during AI analysis |
+| `revoke`                      | str \| list[str] | None | Finding IDs whose live credential `analyze()` approves revoking (permanent) |
+| `confirm_revoke`              | bool | False | Confirm the revocations in `revoke`; without it only the warning is logged |
 
 ## Best Practices
 
