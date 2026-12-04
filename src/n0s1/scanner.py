@@ -72,6 +72,8 @@ report_uuid_default_value = None
 n0s1_token_default_value = None
 wait_default_value = None
 allow_secret_upload_default_value = False
+revoke_default_value = None
+confirm_revoke_default_value = False
 
 # Report fields owned by the n0s1 backend. On every `analyze` call they are
 # copied from the backend's report into the local report file, which is the
@@ -132,7 +134,8 @@ class SecretScanner():
                  email=email_default_value, owner=owner_default_value, repo=repo_default_value,
                  branch=branch_default_value, scan_path=scan_path_default_value,
                  report_uuid=report_uuid_default_value, n0s1_token=n0s1_token_default_value,
-                 wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value):
+                 wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
+                 revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value):
         global n0s1_version
         self.logging_function = log_message
 
@@ -188,14 +191,14 @@ class SecretScanner():
                        "scan_date": {"timestamp": datetime_now_obj.timestamp(), "date_utc": date_utc},
                        "regex_config": {}, "findings": {}}
 
-        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload)
+        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
             skip_comment=None, show_matched_secret_on_logs=None, ai_analysis=None, private=None, debug=None, secret_manager=None,
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
-            n0s1_token=None, wait=None, allow_secret_upload=None):
+            n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -265,6 +268,11 @@ class SecretScanner():
             self.wait = wait
         if allow_secret_upload is not None:
             self.allow_secret_upload = allow_secret_upload
+        if revoke is not None:
+            # Finding IDs whose live credential analyze() approves revoking (needs confirm_revoke).
+            self.revoke_findings = [revoke] if isinstance(revoke, str) else list(revoke)
+        if confirm_revoke is not None:
+            self.confirm_revoke = bool(confirm_revoke)
 
         DEBUG = self.debug
 

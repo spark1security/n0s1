@@ -443,8 +443,8 @@ def main():
     secret_scanner.set(config_file=args.config_file)
     secret_scanner.set(n0s1_token=getattr(args, "n0s1_api_key", None))
     secret_scanner.set(wait=getattr(args, "wait", None))
-    secret_scanner.revoke_findings = list(getattr(args, "revoke", None) or [])
-    secret_scanner.confirm_revoke = bool(getattr(args, "confirm_revoke", False))
+    secret_scanner.set(revoke=getattr(args, "revoke", None) or [],
+                       confirm_revoke=bool(getattr(args, "confirm_revoke", False)))
     secret_scanner.set(allow_secret_upload=getattr(args, "allow_secret_upload", False))
     secret_scanner.set(report_uuid=getattr(args, "report_uuid", None))
 

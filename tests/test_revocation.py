@@ -109,10 +109,18 @@ class ExecutionTest(unittest.TestCase):
 
 class ApprovalTest(unittest.TestCase):
     def _scanner(self, confirm):
+        return scanner.SecretScanner(report_uuid="u", n0s1_token="t", revoke=["f1", "f2"],
+                                     confirm_revoke=confirm)
+
+    def test_set_accepts_a_single_finding_id_and_keeps_unset_values(self):
         s = scanner.SecretScanner(report_uuid="u", n0s1_token="t")
-        s.revoke_findings = ["f1", "f2"]
-        s.confirm_revoke = confirm
-        return s
+        self.assertEqual((s.revoke_findings, s.confirm_revoke), ([], False))
+        s.set(revoke="f1")
+        self.assertEqual((s.revoke_findings, s.confirm_revoke), (["f1"], False))
+        s.set(confirm_revoke=True)
+        self.assertEqual((s.revoke_findings, s.confirm_revoke), (["f1"], True))
+        s.set(revoke=[])
+        self.assertEqual(s.revoke_findings, [])
 
     def test_without_confirmation_only_the_warning_is_shown(self):
         client = MagicMock()
