@@ -74,6 +74,7 @@ wait_default_value = None
 allow_secret_upload_default_value = False
 revoke_default_value = None
 confirm_revoke_default_value = False
+cancel_default_value = False
 
 # Report fields owned by the n0s1 backend. On every `analyze` call they are
 # copied from the backend's report into the local report file, which is the
@@ -135,7 +136,8 @@ class SecretScanner():
                  branch=branch_default_value, scan_path=scan_path_default_value,
                  report_uuid=report_uuid_default_value, n0s1_token=n0s1_token_default_value,
                  wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
-                 revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value):
+                 revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
+                 cancel=cancel_default_value):
         global n0s1_version
         self.logging_function = log_message
 
@@ -171,6 +173,7 @@ class SecretScanner():
         self.wait = None
         self.revoke_findings = []
         self.confirm_revoke = False
+        self.cancel = False
         self.allow_secret_upload = False
         self.last_ai_task_state = None
         self.last_next_poll_after = None
@@ -191,14 +194,15 @@ class SecretScanner():
                        "scan_date": {"timestamp": datetime_now_obj.timestamp(), "date_utc": date_utc},
                        "regex_config": {}, "findings": {}}
 
-        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke)
+        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
             skip_comment=None, show_matched_secret_on_logs=None, ai_analysis=None, private=None, debug=None, secret_manager=None,
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
-            n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None):
+            n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
+            cancel=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -273,6 +277,9 @@ class SecretScanner():
             self.revoke_findings = [revoke] if isinstance(revoke, str) else list(revoke)
         if confirm_revoke is not None:
             self.confirm_revoke = bool(confirm_revoke)
+        if cancel is not None:
+            # analyze() cancels the report's AI analysis instead of advancing it.
+            self.cancel = bool(cancel)
 
         DEBUG = self.debug
 
@@ -761,6 +768,15 @@ class SecretScanner():
 
         n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
 
+        if self.cancel:
+            if self.revoke_findings:
+                self.log_message("--cancel and --revoke can't be used together.")
+                return "error"
+            if not report_uuid:
+                self.log_message("--cancel needs the report UUID: pass --report-uuid, or a report file that has one.")
+                return "error"
+            return self._cancel_analysis(n0s1_pro, report_uuid)
+
         if report_uuid and self.revoke_findings:
             if not self._approve_revocations(n0s1_pro, report_uuid):
                 return "error"
@@ -840,12 +856,52 @@ class SecretScanner():
                 self.log_message(f"AI analysis for report [{report_uuid}] in progress (status: {ai_status}). Try again later.")
                 return ai_status
 
+            if ai_status == "cancelled":
+                finished = ((n0s1_tasks or {}).get("tasks") or {}).get("ai_validation", {}).get("finished_at")
+                when = f" on {finished}" if finished else ""
+                self.log_message(f"AI analysis for report [{report_uuid}] was cancelled{when}. No credentials "
+                                 f"were tested after that. To validate them, run a new scan with --ai-analysis.")
+                return "cancelled"
+
+            if ai_status == "failed" and status_data.get("ai_failure_reason") == "stale":
+                self.log_message(f"AI analysis for report [{report_uuid}] expired: `n0s1 analyze` was not run "
+                                 f"in time. To validate the credentials, run a new scan with --ai-analysis.")
+                return "expired"
+
             if ai_status == "failed":
                 self.log_message(f"AI analysis failed for report [{report_uuid}].")
                 return "failed"
 
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
+
+    def _cancel_analysis(self, n0s1_pro, report_uuid) -> str:
+        """--cancel: stop the report's AI analysis on the backend. Returns "cancel_ok" when
+        it is cancelled (now or already), else "error"."""
+        status, body = n0s1_pro.cancel_ai_analysis(report_uuid)
+        if status == 200:
+            self.log_message(f"AI analysis for report [{report_uuid}] cancelled. Findings that already had a "
+                             f"verdict keep it; the others stay unvalidated. The credentials stored on the "
+                             f"backend for this report were deleted.")
+            return "cancel_ok"
+        if status == 409 and body.get("ai_analysis_status") == "cancelled":
+            self.log_message(f"AI analysis for report [{report_uuid}] was already cancelled.")
+            return "cancel_ok"
+        if status == 409:
+            current = body.get("ai_analysis_status")
+            detail = body.get("message") or body.get("error") or "refused by the backend"
+            suffix = f" (status: {current})" if current else ""
+            self.log_message(f"AI analysis for report [{report_uuid}] not cancelled: {detail}{suffix}")
+        elif status == 404:
+            self.log_message(f"Report [{report_uuid}] not found on backend (or this backend can't cancel "
+                             f"AI analysis).")
+        elif status in (401, 403):
+            self.log_message("Not authorized to cancel this report's AI analysis. Check your n0s1 API key.")
+        elif status is None:
+            self.log_message("Could not reach the n0s1 backend to cancel the AI analysis.")
+        else:
+            self.log_message(f"Failed to cancel the AI analysis. HTTP status: [{status}]")
+        return "error"
 
     def _approve_revocations(self, n0s1_pro, report_uuid) -> bool:
         """--revoke FINDING_ID [--confirm-revoke]: approve each revocation on the backend.

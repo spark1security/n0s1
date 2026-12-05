@@ -455,7 +455,7 @@ n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file repor
 
 ```bash
 n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--wait [MINUTES]]
-             [--revoke <finding-id> ... --confirm-revoke]
+             [--revoke <finding-id> ... --confirm-revoke] [--cancel]
 ```
 
 **Options:**
@@ -466,6 +466,7 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 - `--wait [MINUTES]` — Block until analysis completes or `MINUTES` elapse (default 30 when `--wait` is given without a value). Polls at the interval the backend suggests (minimum 5 seconds; 30 seconds with older backends) and logs progress. Useful for CI/CD pipelines that cannot implement their own retry loop.
 - `--revoke <finding-id>` — Approve revoking the live credential of this finding. Repeat the flag for several findings. Requires `--confirm-revoke`; see [Revoking a live credential](#revoking-a-live-credential).
 - `--confirm-revoke` — Confirm the revocations requested with `--revoke`. Without it, `analyze` only prints the warning and approves nothing.
+- `--cancel` — Cancel the report's AI analysis instead of advancing it; see [Cancelling an AI analysis](#cancelling-an-ai-analysis). Can't be combined with `--revoke`.
 
 **The report file is kept in sync.** Every `analyze` call rewrites `--report-file` (atomically) with the backend's current view: `n0s1_tasks` for the report and `ai_report`, `leak_status` and `leak_reason` for each finding. Data that exists only locally is kept, and plaintext secrets are never written. Read this file to decide whether to call `analyze` again.
 
@@ -480,13 +481,15 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
 | `complete` | Verdicts written; report file updated |
 | `failed` | Unrecoverable error |
+| `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
+| `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
 
 **Exit codes:**
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Analysis complete (or successfully submitted/advanced) |
-| `1` | Real error — misconfiguration, HTTP failure, AI analysis `failed`, or `--wait` timeout elapsed |
+| `0` | Analysis complete (or successfully submitted/advanced), or `--cancel` cancelled it |
+| `1` | Real error — misconfiguration, HTTP failure, AI analysis `failed`, `expired` or `cancelled`, a refused `--cancel`, or `--wait` timeout elapsed |
 | `2` | Analysis still pending — backend not ready yet; call again to retry |
 
 Exit code `2` is the machine-readable signal for "not ready yet." Automated workflows can branch on it without parsing log output.
@@ -508,6 +511,18 @@ n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file repor
 The approval is recorded on the backend. The revocation request runs, once, with the real credential on this or the next `analyze` call, and the validation requests run again to confirm the credential no longer works. All responses are redacted before they are stored or uploaded. Findings that can still be revoked keep their encrypted secret until revocation is no longer possible.
 
 Revocation is only available from the CLI and the SDK, not from the MCP `analyze_report` tool.
+
+### Cancelling an AI analysis
+
+Stop a report's AI analysis, for example one you started by mistake or no longer need:
+
+```bash
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --cancel
+```
+
+The backend cancels any AI work still queued, and nothing tests the report's credentials after that. Findings that already had a verdict keep it; the others stay unvalidated. The credentials the backend stored for the report are deleted. You can also cancel from the scan page in the dashboard.
+
+The backend refuses (exit code `1`) when the analysis already finished, or while a revocation is queued or running. Cancelling a report that is already cancelled succeeds. Afterwards, `analyze` reports the status `cancelled` and exits with `1`, and `--wait` stops polling. A cancelled analysis isn't restarted by `analyze`: to validate the credentials, run a new scan with `--ai-analysis`.
 
 ### Automating `analyze` in CI/CD
 
@@ -747,6 +762,8 @@ Submit a report for AI analysis, or advance an in-progress analysis to the next 
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
 | `complete` | Verdicts written to report |
 | `failed` | Unrecoverable error |
+| `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
+| `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
 
 Revoking credentials is not available through MCP; use `n0s1 analyze --revoke` (see [Revoking a live credential](#revoking-a-live-credential)).
 

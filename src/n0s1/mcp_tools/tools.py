@@ -712,7 +712,7 @@ def analyze_report(
     """Submit or advance async AI analysis for a previously uploaded report.
 
     Call once after a scan to queue analysis, then call again periodically
-    until ai_analysis_status is "complete" or "failed".  Pass wait_minutes
+    until ai_analysis_status is "complete", "failed", "cancelled" or "expired".  Pass wait_minutes
     to block internally until a terminal state or the timeout elapses.
 
     Args:
@@ -733,6 +733,8 @@ def analyze_report(
           "pending_verdict" — responses uploaded; backend computing verdicts
           "complete"        — verdicts written; report_file updated if provided
           "failed"          — unrecoverable error
+          "cancelled"       — cancelled by the user (terminal)
+          "expired"         — not advanced in time; the backend gave up (terminal)
           "submitted"       — first-time submission (no prior record on backend)
           "error"           — misconfiguration or HTTP failure
           "timeout"         — wait_minutes elapsed before analysis reached a terminal state
@@ -753,6 +755,10 @@ def analyze_report(
         "pending_verdict": "HTTP responses uploaded — backend is computing verdicts.",
         "complete": "AI analysis complete.",
         "failed": "AI analysis failed on the backend.",
+        "cancelled": "AI analysis was cancelled. Verdicts computed before the cancel are kept; "
+                     "run a new scan with AI analysis to validate the rest.",
+        "expired": "AI analysis expired: it was not advanced in time. Run a new scan with AI analysis "
+                   "to validate the credentials.",
         "submitted": f"Report submitted for AI analysis. Report UUID: {report_uuid}",
         "error": "analyze() encountered an error — check logs for details.",
         "timeout": f"Timed out after {wait_minutes}m — analysis still in progress. Call again to retry." if wait_minutes is not None else "Timed out waiting for analysis — still in progress. Call again to retry.",

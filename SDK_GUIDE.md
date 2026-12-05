@@ -141,6 +141,7 @@ scanner.SecretScanner(
     allow_secret_upload=False,      # bool: upload encrypted secrets to n0s1 backend (default: False)
     revoke=None,                    # str | list[str]: finding IDs whose live credential analyze() approves revoking
     confirm_revoke=False,           # bool: confirm the revocations in `revoke`; without it only the warning is logged
+    cancel=False,                   # bool: analyze() cancels the report's AI analysis instead of advancing it
 )
 ```
 
@@ -223,6 +224,9 @@ status = scanner_instance.analyze()
 | `"submitted"` | First submission accepted; backend is queuing |
 | `"pending"` / `"pending_step1_batch"` / `"pending_verdict"` | Backend still processing — call again later |
 | `"failed"` | Unrecoverable AI analysis failure |
+| `"expired"` | The backend gave up waiting for `analyze` to run the validation step (7 days by default). Run a new scan to validate the credentials |
+| `"cancelled"` | The AI analysis was cancelled (from the dashboard or with `cancel=True`). Verdicts computed before the cancel are kept |
+| `"cancel_ok"` | Only with `cancel=True`: the analysis is now cancelled (or already was) |
 | `"error"` | Misconfiguration or HTTP error, or no finding could be validated because the one-time report key was already used or expired (run a new scan) |
 | `"skipped"` | The backend is in a state this client has nothing to do for |
 
@@ -240,6 +244,13 @@ analyzer = scanner.SecretScanner(
 )
 analyzer.set(revoke=["<finding-id>"], confirm_revoke=True)
 status = analyzer.analyze()  # approves, then runs the revocation on this or the next call
+```
+
+**Cancelling the AI analysis.** With `cancel=True`, `analyze()` stops the report's AI analysis on the backend and does nothing else: it returns `"cancel_ok"`, or `"error"` if the backend refused (for example, the analysis already finished, or a revocation is queued or running). Verdicts computed before the cancel are kept; the credentials the backend stored for the report are deleted. `cancel` can't be combined with `revoke`.
+
+```python
+analyzer.set(cancel=True)
+status = analyzer.analyze()  # "cancel_ok"
 ```
 
 #### `analyze_blocking(wait_minutes, poll_interval=30)`
@@ -995,6 +1006,7 @@ The `scan()` method returns a dictionary with the following structure:
 | `allow_secret_upload`         | bool | False | Upload encrypted secrets to the n0s1 backend during AI analysis |
 | `revoke`                      | str \| list[str] | None | Finding IDs whose live credential `analyze()` approves revoking (permanent) |
 | `confirm_revoke`              | bool | False | Confirm the revocations in `revoke`; without it only the warning is logged |
+| `cancel`                      | bool | False | `analyze()` cancels the report's AI analysis instead of advancing it |
 
 ## Best Practices
 

@@ -677,6 +677,22 @@ class Spark1(http_client.HttpClient):
             logging.warning("approve_revocation: %s", ex)
             return None, {}
 
+    def cancel_ai_analysis(self, report_uuid: str):
+        """POST .../ai/cancel: stop the report's AI analysis. Returns (status_code, body)."""
+        url = f"{self.base_url}/api/v1/scans/{report_uuid}/ai/cancel"
+        try:
+            r = self._post_request(url, json={})
+            if r is None:
+                return None, {}
+            try:
+                body = r.json()
+            except ValueError:
+                body = {}
+            return r.status_code, (body if isinstance(body, dict) else {})
+        except Exception as ex:
+            logging.warning("cancel_ai_analysis: %s", ex)
+            return None, {}
+
     def claim_revocation(self, report_uuid: str, finding_id: str, action_id: str) -> bool:
         """Claim an approved revocation right before sending it (approved → executing)."""
         if not action_id:
