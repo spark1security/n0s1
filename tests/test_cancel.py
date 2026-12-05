@@ -145,5 +145,62 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(client.cancel_ai_analysis("u-1"), (None, {}))
 
 
+
+class McpNeverRevokesTest(unittest.TestCase):
+    """With run_revocations=False (the MCP analyze_report tool), analyze() doesn't run the
+    client step while a revocation is approved: that step would send it."""
+
+    def _client(self, revocation_state):
+        client = MagicMock()
+        ai_report = {"request_validator": {"testable": True}, "response_validator": {"status_code": 200}}
+        if revocation_state:
+            ai_report["revocation"] = {"state": revocation_state, "action_id": "a1"}
+        client.get_scan_status.return_value = {
+            "ai_analysis_status": "waiting_client",
+            "report": {"uuid": "u-1", "findings": {"f1": {"id": "f1", "ai_report": ai_report}}},
+        }
+        client.execute_request_validators.side_effect = lambda report: report
+        client.upload_responses.return_value = MagicMock(status_code=200)
+        client.last_validation = {"executed": 1}
+        return client
+
+    def test_mcp_mode_sends_nothing_while_a_revocation_is_approved(self):
+        for state in ("approved", "executing"):
+            client = self._client(state)
+            with self.subTest(state=state):
+                self.assertEqual(_run(client, run_revocations=False), "revocation_pending")
+                client.execute_request_validators.assert_not_called()
+                client.upload_responses.assert_not_called()
+
+    def test_mcp_mode_still_validates_when_no_revocation_is_approved(self):
+        for state in (None, "available", "done"):
+            client = self._client(state)
+            with self.subTest(state=state):
+                self.assertEqual(_run(client, run_revocations=False), "pending_verdict")
+                client.execute_request_validators.assert_called_once()
+
+    def test_cli_default_runs_the_approved_revocation(self):
+        client = self._client("approved")
+        self.assertEqual(_run(client), "pending_verdict")
+        client.execute_request_validators.assert_called_once()
+
+    def test_wait_stops_instead_of_polling(self):
+        client = self._client("approved")
+        with patch.object(scanner.spark1, "Spark1", return_value=client), \
+                patch.object(scanner.time, "sleep", side_effect=AssertionError("kept polling")):
+            self.assertEqual(_scanner(run_revocations=False).analyze_blocking(5), "revocation_pending")
+
+    def test_the_mcp_tool_turns_revocations_off(self):
+        from n0s1.mcp_tools import tools
+        from n0s1.mcp_tools.context import ToolContext
+        instance = MagicMock()
+        instance.analyze.return_value = "revocation_pending"
+        with patch.object(tools._scanner, "SecretScanner", return_value=instance) as ctor:
+            out = tools.analyze_report("u-1", n0s1_token="t", ctx=ToolContext())
+        self.assertIs(ctor.call_args.kwargs["run_revocations"], False)
+        self.assertEqual(out.ai_analysis_status, "revocation_pending")
+        self.assertIn("not through MCP", out.message)
+
+
 if __name__ == "__main__":
     unittest.main()

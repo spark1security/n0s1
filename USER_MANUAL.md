@@ -510,7 +510,7 @@ n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file repor
 
 The approval is recorded on the backend. The revocation request runs, once, with the real credential on this or the next `analyze` call, and the validation requests run again to confirm the credential no longer works. All responses are redacted before they are stored or uploaded. Findings that can still be revoked keep their encrypted secret until revocation is no longer possible.
 
-Revocation is only available from the CLI and the SDK, not from the MCP `analyze_report` tool.
+Revocation is only available from the CLI and the SDK, not from the MCP `analyze_report` tool. The MCP tool never sends a revocation either: while one is approved for a report, it skips the validation step, sends nothing and returns `revocation_pending`. Run `n0s1 analyze` yourself to send it.
 
 ### Cancelling an AI analysis
 
@@ -764,8 +764,9 @@ Submit a report for AI analysis, or advance an in-progress analysis to the next 
 | `failed` | Unrecoverable error |
 | `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
 | `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
+| `revocation_pending` | A credential revocation is approved for this report. Nothing was sent: run `n0s1 analyze` yourself |
 
-Revoking credentials is not available through MCP; use `n0s1 analyze --revoke` (see [Revoking a live credential](#revoking-a-live-credential)).
+Revoking credentials is not available through MCP, and `analyze_report` never sends an approved revocation; use `n0s1 analyze --revoke` (see [Revoking a live credential](#revoking-a-live-credential)).
 
 #### AI analysis workflow via MCP
 

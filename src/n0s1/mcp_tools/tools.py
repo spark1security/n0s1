@@ -735,6 +735,8 @@ def analyze_report(
           "failed"          — unrecoverable error
           "cancelled"       — cancelled by the user (terminal)
           "expired"         — not advanced in time; the backend gave up (terminal)
+          "revocation_pending" — a revocation is approved; nothing was sent. It runs only
+                              from `n0s1 analyze` (CLI), never through MCP
           "submitted"       — first-time submission (no prior record on backend)
           "error"           — misconfiguration or HTTP failure
           "timeout"         — wait_minutes elapsed before analysis reached a terminal state
@@ -743,6 +745,7 @@ def analyze_report(
         report_uuid=report_uuid,
         report_file=report_file,
         n0s1_token=n0s1_token,
+        run_revocations=False,   # revoking is a human action from the CLI or dashboard, never MCP
     )
     if wait_minutes is not None:
         ai_status = s.analyze_blocking(wait_minutes)
@@ -757,6 +760,8 @@ def analyze_report(
         "failed": "AI analysis failed on the backend.",
         "cancelled": "AI analysis was cancelled. Verdicts computed before the cancel are kept; "
                      "run a new scan with AI analysis to validate the rest.",
+        "revocation_pending": ("A credential revocation is approved for this scan. It runs when you run "
+                               "`n0s1 analyze` yourself, not through MCP. Nothing was sent."),
         "expired": "AI analysis expired: it was not advanced in time. Run a new scan with AI analysis "
                    "to validate the credentials.",
         "submitted": f"Report submitted for AI analysis. Report UUID: {report_uuid}",

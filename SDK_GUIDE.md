@@ -142,6 +142,7 @@ scanner.SecretScanner(
     revoke=None,                    # str | list[str]: finding IDs whose live credential analyze() approves revoking
     confirm_revoke=False,           # bool: confirm the revocations in `revoke`; without it only the warning is logged
     cancel=False,                   # bool: analyze() cancels the report's AI analysis instead of advancing it
+    run_revocations=True,           # bool: False = analyze() never sends an approved revocation (used by MCP)
 )
 ```
 
@@ -227,6 +228,7 @@ status = scanner_instance.analyze()
 | `"expired"` | The backend gave up waiting for `analyze` to run the validation step (7 days by default). Run a new scan to validate the credentials |
 | `"cancelled"` | The AI analysis was cancelled (from the dashboard or with `cancel=True`). Verdicts computed before the cancel are kept |
 | `"cancel_ok"` | Only with `cancel=True`: the analysis is now cancelled (or already was) |
+| `"revocation_pending"` | Only with `run_revocations=False`: a revocation is approved for the report, so the validation step didn't run and nothing was sent |
 | `"error"` | Misconfiguration or HTTP error, or no finding could be validated because the one-time report key was already used or expired (run a new scan) |
 | `"skipped"` | The backend is in a state this client has nothing to do for |
 
@@ -1007,6 +1009,7 @@ The `scan()` method returns a dictionary with the following structure:
 | `revoke`                      | str \| list[str] | None | Finding IDs whose live credential `analyze()` approves revoking (permanent) |
 | `confirm_revoke`              | bool | False | Confirm the revocations in `revoke`; without it only the warning is logged |
 | `cancel`                      | bool | False | `analyze()` cancels the report's AI analysis instead of advancing it |
+| `run_revocations`             | bool | True | `False`: `analyze()` never sends an approved revocation; while one is approved it skips the validation step and returns `"revocation_pending"`. The MCP `analyze_report` tool uses `False` |
 
 ## Best Practices
 

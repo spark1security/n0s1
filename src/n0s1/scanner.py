@@ -75,6 +75,7 @@ allow_secret_upload_default_value = False
 revoke_default_value = None
 confirm_revoke_default_value = False
 cancel_default_value = False
+run_revocations_default_value = True
 
 # Report fields owned by the n0s1 backend. On every `analyze` call they are
 # copied from the backend's report into the local report file, which is the
@@ -122,6 +123,16 @@ def _merge_server_fields(local_report, remote_report, n0s1_tasks=None):
     return merged
 
 
+def _revocation_approved(report: dict) -> bool:
+    """True if any finding has a revocation approved or being sent (backend projection)."""
+    findings = (report or {}).get("findings") or {}
+    for finding in (findings.values() if isinstance(findings, dict) else findings):
+        state = (((finding or {}).get("ai_report") or {}).get("revocation") or {}).get("state")
+        if state in ("approved", "executing"):
+            return True
+    return False
+
+
 class SecretScanner():
     def __init__(self, target=None, regex_file=regex_file_default_value, config_file=config_file_default_value,
                  report_file=report_file_default_value, report_format=report_format_default_value,
@@ -137,7 +148,7 @@ class SecretScanner():
                  report_uuid=report_uuid_default_value, n0s1_token=n0s1_token_default_value,
                  wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
                  revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
-                 cancel=cancel_default_value):
+                 cancel=cancel_default_value, run_revocations=run_revocations_default_value):
         global n0s1_version
         self.logging_function = log_message
 
@@ -174,6 +185,7 @@ class SecretScanner():
         self.revoke_findings = []
         self.confirm_revoke = False
         self.cancel = False
+        self.run_revocations = True
         self.allow_secret_upload = False
         self.last_ai_task_state = None
         self.last_next_poll_after = None
@@ -194,7 +206,8 @@ class SecretScanner():
                        "scan_date": {"timestamp": datetime_now_obj.timestamp(), "date_utc": date_utc},
                        "regex_config": {}, "findings": {}}
 
-        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel)
+        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
+                 run_revocations=run_revocations)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
@@ -202,7 +215,7 @@ class SecretScanner():
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
             n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
-            cancel=None):
+            cancel=None, run_revocations=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -280,6 +293,10 @@ class SecretScanner():
         if cancel is not None:
             # analyze() cancels the report's AI analysis instead of advancing it.
             self.cancel = bool(cancel)
+        if run_revocations is not None:
+            # False (MCP): analyze() never sends an approved revocation, so it doesn't run
+            # the client step while one is approved; the user runs `n0s1 analyze` instead.
+            self.run_revocations = bool(run_revocations)
 
         DEBUG = self.debug
 
@@ -816,6 +833,14 @@ class SecretScanner():
                 if "uuid" not in target_report or not target_report["uuid"] or len(str(target_report["uuid"])) <= 0:
                     target_report["uuid"] = report_uuid
 
+                if not self.run_revocations and _revocation_approved(remote_report):
+                    # The client step would also send the approved revocation.
+                    self.log_message(
+                        f"A credential revocation is approved for report [{report_uuid}]. It runs when you run "
+                        f"`n0s1 analyze --report-uuid {report_uuid}` yourself, not through MCP. "
+                        f"Nothing was sent.")
+                    return "revocation_pending"
+
                 updated_report = n0s1_pro.execute_request_validators(target_report)
                 summary = getattr(n0s1_pro, "last_validation", None) or {}
                 if summary.get("skipped_no_key"):
@@ -1019,8 +1044,8 @@ class SecretScanner():
         deadline = time.monotonic() + wait_seconds
         while True:
             status = self.analyze()
-            if status == "error":
-                return status
+            if status in ("error", "revocation_pending"):
+                return status   # revocation_pending: waiting for the user, not the backend
             state = self.last_ai_task_state
             if state is not None:
                 # Backend publishes n0s1_tasks: it decides whether there's more to do
