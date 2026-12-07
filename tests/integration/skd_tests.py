@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 import n0s1.scanner as scanner
 
+AI_ANALYSIS = False
 
 def test_local_scan():
     """Test local filesystem scanning"""
@@ -20,6 +21,7 @@ def test_local_scan():
         target="local_scan",
         scan_path=scan_path,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -42,6 +44,7 @@ def test_slack_scan():
         target="slack_scan",
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -64,6 +67,7 @@ def test_asana_scan():
         target="asana_scan",
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -91,6 +95,7 @@ def test_zendesk_scan():
         email=email,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -120,6 +125,7 @@ def test_github_scan():
         branch=branch,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -152,6 +158,7 @@ def test_gitlab_scan():
         branch=branch,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1",
         scope=scope
     )
@@ -175,6 +182,7 @@ def test_wrike_scan():
         target="wrike_scan",
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -197,6 +205,7 @@ def test_linear_scan():
         target="linear_scan",
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
@@ -226,6 +235,7 @@ def test_jira_scan():
         api_key=api_key,
         scope=scope,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="sarif"
     )
     result = scanner_instance.scan()
@@ -255,6 +265,7 @@ def test_confluence_scan():
         api_key=api_key,
         scope=scope,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="sarif"
     )
     result = scanner_instance.scan()
