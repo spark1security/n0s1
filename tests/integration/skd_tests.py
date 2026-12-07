@@ -321,7 +321,7 @@ def test_jira_scan():
         scope=scope,
         debug=True,
         ai_analysis=AI_ANALYSIS,
-        report_format="sarif"
+        # report_format="sarif"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
@@ -358,7 +358,7 @@ def test_confluence_scan():
         scope=scope,
         debug=True,
         ai_analysis=AI_ANALYSIS,
-        report_format="sarif"
+        # report_format="sarif"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
