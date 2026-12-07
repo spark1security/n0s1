@@ -55,6 +55,7 @@ def test_local_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -84,6 +85,7 @@ def test_slack_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -113,6 +115,7 @@ def test_asana_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -147,6 +150,7 @@ def test_zendesk_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -183,6 +187,7 @@ def test_github_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -223,6 +228,7 @@ def test_gitlab_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -252,6 +258,7 @@ def test_wrike_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -281,6 +288,7 @@ def test_linear_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -317,6 +325,7 @@ def test_jira_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
@@ -353,6 +362,7 @@ def test_confluence_scan():
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
 
 
