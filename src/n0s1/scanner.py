@@ -877,7 +877,7 @@ class SecretScanner():
                 self.log_message(f"AI analysis complete for report [{report_uuid}].")
                 return "complete"
 
-            if ai_status in ("pending", "pending_step1_batch", "pending_verdict"):
+            if ai_status in ("pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch"):
                 self.log_message(f"AI analysis for report [{report_uuid}] in progress (status: {ai_status}). Try again later.")
                 return ai_status
 
@@ -896,6 +896,12 @@ class SecretScanner():
             if ai_status == "failed":
                 self.log_message(f"AI analysis failed for report [{report_uuid}].")
                 return "failed"
+
+            if not ai_status:
+                self.log_message(f"Report [{report_uuid}] was uploaded without AI analysis, so there is "
+                                 f"nothing to advance. To validate its credentials, run a new scan with "
+                                 f"--ai-analysis.")
+                return "skipped"
 
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
@@ -1039,7 +1045,7 @@ class SecretScanner():
         Returns the same status strings as analyze(), plus "timeout" when
         wait_minutes elapses without reaching a terminal state.
         """
-        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "submitted"}
+        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch", "submitted"}
         wait_seconds = wait_minutes * 60
         deadline = time.monotonic() + wait_seconds
         while True:
@@ -1049,7 +1055,7 @@ class SecretScanner():
             state = self.last_ai_task_state
             if state is not None:
                 # Backend publishes n0s1_tasks: it decides whether there's more to do
-                # (also covers states this CLI doesn't know, e.g. pending_step4_batch).
+                # (also covers states this CLI doesn't know).
                 keep_polling = state in _ACTIVE_TASK_STATES
             else:
                 keep_polling = status in _PENDING  # older backend

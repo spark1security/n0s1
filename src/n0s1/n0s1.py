@@ -517,7 +517,7 @@ def main():
         else:
             status = secret_scanner.analyze()
         # Exit codes: 0 = success, 1 = real error/timeout, 2 = pending (retry needed)
-        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "submitted"}
+        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch", "submitted"}
         _ERROR = {"error", "failed", "timeout", "cancelled", "expired"}
         if status in _ERROR:
             sys.exit(1)

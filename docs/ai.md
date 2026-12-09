@@ -510,9 +510,11 @@ analyzer.analyze()
 The `analyze()` call is idempotent — the state machine advances exactly one step per call:
 - `pending` → waits (backend generating request templates)
 - `waiting_client` → executes HTTP validators, re-uploads, exits
-- `pending_verdict` → waits (backend computing verdicts)
+- `pending_verdict` / `pending_step4_batch` → waits (backend computing verdicts)
 - `complete` → saves updated report to `report_file` and logs completion
 - `failed` → logs failure
+- `cancelled` / `expired` → logs that the analysis stopped; run a new scan to validate
+- `skipped` → the report was uploaded without AI analysis; nothing to advance
 
 ### 6. Parallel scanning using map files
 
@@ -647,7 +649,7 @@ Tools read credentials from environment variables by default. Passing `api_key` 
 | `scan_wrike` | _(none — uses `WRIKE_TOKEN`)_ | Scan a Wrike workspace for leaked secrets |
 | `scan_linear` | _(none — uses `LINEAR_TOKEN`)_ | Scan a Linear workspace for leaked secrets |
 | `scan_zendesk` | `workspace_url` | Scan a Zendesk workspace for leaked secrets |
-| `get_scan_status` | `report_uuid` | Check the status of a previous scan (includes `ai_analysis_status`) |
+| `get_scan_status` | `report_uuid` | Check the status of a scan (includes `ai_analysis_status`). For a completed scan or one this process didn't start, asks the backend when `n0s1_token` / `N0S1_TOKEN` is set |
 | `get_scan_findings` | `report_uuid` | Retrieve paginated findings for a completed scan |
 | `analyze_report` | `report_uuid` | Submit or advance async AI analysis for an uploaded report |
 
@@ -713,8 +715,11 @@ Every `scan_*` tool returns a `ScanResult`:
 `get_scan_status` returns a lightweight `Status`:
 
 ```python
-{"report_uuid": "...", "status": "complete", "progress_pct": 100.0, "error": null}
+{"report_uuid": "...", "status": "complete", "progress_pct": 100.0, "error": null,
+ "ai_analysis_status": "cancelled"}   # None when the scan has no AI analysis; "expired" when the backend gave up
 ```
+
+Scans started in the same process come from its in-memory store. For a completed scan, or a UUID the process doesn't know (started elsewhere or before a restart), the backend is asked when an API key is available (`n0s1_token`, else `N0S1_TOKEN`). Without one, an unknown UUID returns `status="pending"`.
 
 `get_scan_findings` returns a `FindingsPage` (paginated, 50 findings per page):
 

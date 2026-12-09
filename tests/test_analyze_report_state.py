@@ -78,11 +78,18 @@ class AnalyzeReportStateTest(unittest.TestCase):
         self.assertEqual(saved["findings"]["f1"]["local_note"], "kept")
         self.assertEqual(saved["tool"], {"name": "n0s1"})
 
-    def test_state_unknown_to_cli_still_updates_report(self):
-        # pending_step4_batch → "Nothing to do" (exit 0) by design; the report says running.
+    def test_step4_batch_is_in_progress_and_updates_report(self):
+        # The backend's last batch step: still running, not "nothing to do".
         self.client.get_scan_status.return_value = _status("pending_step4_batch", "running")
-        self.assertEqual(self._scanner().analyze(), "skipped")
+        self.assertEqual(self._scanner().analyze(), "pending_step4_batch")
         self.assertEqual(self._read()["n0s1_tasks"]["tasks"]["ai_validation"]["state"], "running")
+
+    def test_scan_without_ai_analysis_is_skipped_with_a_reason(self):
+        self.client.get_scan_status.return_value = _status(None, "done", with_tasks=False)
+        s = self._scanner()
+        with patch.object(s, "log_message") as log:
+            self.assertEqual(s.analyze(), "skipped")
+        self.assertIn("uploaded without AI analysis", " ".join(str(c.args[0]) for c in log.call_args_list))
 
     def test_complete_merges_verdicts_without_copying_secrets(self):
         remote_findings = {"f1": {"id": "f1", "secret": "abc***",

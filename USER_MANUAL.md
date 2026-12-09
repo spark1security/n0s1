@@ -479,16 +479,18 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 | `pending` | Queued; backend is generating request templates |
 | `waiting_client` | Templates ready; `analyze` will execute them automatically |
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
+| `pending_step4_batch` | Backend is computing verdicts (batch in flight); call again later |
 | `complete` | Verdicts written; report file updated |
 | `failed` | Unrecoverable error |
 | `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
 | `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
+| `skipped` | The report was uploaded without AI analysis, so there is nothing to advance. AI analysis can't be added to an existing report: run a new scan with `--ai-analysis` |
 
 **Exit codes:**
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Analysis complete (or successfully submitted/advanced), or `--cancel` cancelled it |
+| `0` | Analysis complete (or successfully submitted/advanced), `--cancel` cancelled it, or nothing to advance (`skipped`) |
 | `1` | Real error — misconfiguration, HTTP failure, AI analysis `failed`, `expired` or `cancelled`, a refused `--cancel`, or `--wait` timeout elapsed |
 | `2` | Analysis still pending — backend not ready yet; call again to retry |
 
@@ -727,8 +729,8 @@ Use `--scope project` instead of `--scope user` to limit the server to the curre
 | `scan_linear` | Scan Linear issues for leaked secrets |
 | `scan_asana` | Scan Asana tasks for leaked secrets |
 | `scan_wrike` | Scan Wrike tasks for leaked secrets |
-| `scan_local` | Scan a local filesystem path for leaked secrets |
-| `get_scan_status` | Return the current status of a previously started scan |
+| `scan_local` | Scan a local filesystem path for leaked secrets. Sends nothing without `N0S1_TOKEN`; with it, the redacted report is uploaded to the n0s1 backend. No AI analysis: use `n0s1 local_scan --ai-analysis` |
+| `get_scan_status` | Return the current status of a scan, including `ai_analysis_status`. For a completed scan or one the server didn't start, asks the n0s1 backend when an API key is set (`n0s1_api_key` or `N0S1_TOKEN`) |
 | `get_scan_findings` | Return a paginated list of findings for a completed scan |
 | `analyze_report` | Submit or advance async AI analysis for a previously uploaded report |
 
@@ -760,11 +762,13 @@ Submit a report for AI analysis, or advance an in-progress analysis to the next 
 | `pending` | Queued; backend is generating request templates |
 | `waiting_client` | Templates ready; call again with `report_file` to execute HTTP validators |
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
+| `pending_step4_batch` | Backend is computing verdicts (batch in flight); call again later |
 | `complete` | Verdicts written to report |
 | `failed` | Unrecoverable error |
 | `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
 | `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
 | `revocation_pending` | A credential revocation is approved for this report. Nothing was sent: run `n0s1 analyze` yourself |
+| `skipped` | The scan was uploaded without AI analysis; nothing to advance. Run a new scan with `ai_analysis=true` |
 
 Revoking credentials is not available through MCP, and `analyze_report` never sends an approved revocation; use `n0s1 analyze --revoke` (see [Revoking a live credential](#revoking-a-live-credential)).
 

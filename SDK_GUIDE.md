@@ -223,14 +223,14 @@ status = scanner_instance.analyze()
 |---|---|
 | `"complete"` | Analysis finished |
 | `"submitted"` | First submission accepted; backend is queuing |
-| `"pending"` / `"pending_step1_batch"` / `"pending_verdict"` | Backend still processing — call again later |
+| `"pending"` / `"pending_step1_batch"` / `"pending_verdict"` / `"pending_step4_batch"` | Backend still processing — call again later |
 | `"failed"` | Unrecoverable AI analysis failure |
 | `"expired"` | The backend gave up waiting for `analyze` to run the validation step (7 days by default). Run a new scan to validate the credentials |
 | `"cancelled"` | The AI analysis was cancelled (from the dashboard or with `cancel=True`). Verdicts computed before the cancel are kept |
 | `"cancel_ok"` | Only with `cancel=True`: the analysis is now cancelled (or already was) |
 | `"revocation_pending"` | Only with `run_revocations=False`: a revocation is approved for the report, so the validation step didn't run and nothing was sent |
 | `"error"` | Misconfiguration or HTTP error, or no finding could be validated because the one-time report key was already used or expired (run a new scan) |
-| `"skipped"` | The backend is in a state this client has nothing to do for |
+| `"skipped"` | Nothing to advance: the report was uploaded without AI analysis (it can't be added later; run a new scan with `ai_analysis=True`), or the backend is in a state this client doesn't know |
 
 Re-call on any pending status until `"complete"` is returned.
 
@@ -827,7 +827,7 @@ for finding in result.findings:
 | `scan_wrike` | _(none)_ | `WRIKE_TOKEN` |
 | `scan_linear` | _(none)_ | `LINEAR_TOKEN` |
 | `scan_zendesk` | `workspace_url` | `ZENDESK_TOKEN`, `ZENDESK_EMAIL` |
-| `get_scan_status` | `report_uuid` | _(none)_ |
+| `get_scan_status` | `report_uuid` | _(optional)_ `N0S1_TOKEN`, or the `n0s1_token` keyword: for a completed scan or one this process didn't start, the backend is asked so `ai_analysis_status` is current |
 | `get_scan_findings` | `report_uuid` | _(none)_ |
 
 All `scan_*` functions accept `api_key` / `email` as keyword overrides. Every function also takes `ctx: ToolContext` as a required keyword argument.
