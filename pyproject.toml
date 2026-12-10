@@ -32,7 +32,7 @@ dependencies = [
     "toml",
     "jira",
     "pyyaml",
-    "atlassian-python-api",
+    "atlassian-python-api>=4,<5",  # 5.x moved Confluence Cloud to the v2 API (generators; no get_page_comments/get_page_by_id)
     "asana==3.2.2",
     "zenpy",
     "PyGithub",

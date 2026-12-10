@@ -7,6 +7,35 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
 import n0s1.scanner as scanner
 
+AI_ANALYSIS = False
+ANALYZE_AI_RESULTS = False
+REPORT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def report_path(platform):
+    """Per-test report file, so scans don't overwrite each other"""
+    return os.path.join(REPORT_DIR, f"skd_{platform}_report.json")
+
+
+def analyze_report(platform):
+    """Run `n0s1 analyze --report-file` on the platform's existing scan report"""
+    print("\n" + "="*60)
+    print(f"Testing {platform.upper()}_ANALYZE")
+    print("="*60)
+
+    report_file = report_path(platform)
+    if not os.getenv("N0S1_TOKEN"):
+        print("SKIPPED: N0S1_TOKEN environment variable not set")
+        return None
+    if not os.path.exists(report_file):
+        print(f"SKIPPED: report file [{report_file}] not found, run the scan first")
+        return None
+
+    print(f"Analyzing report file: {report_file}")
+    status = scanner.SecretScanner(report_file=report_file, debug=True).analyze()
+    print(f"Analyze status: {status}")
+    return status
+
 
 def test_local_scan():
     """Test local filesystem scanning"""
@@ -18,13 +47,21 @@ def test_local_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="local_scan",
+        report_file=report_path("local"),
         scan_path=scan_path,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_local_analyze():
+    """Test AI analysis of the existing Local scan report"""
+    return analyze_report("local")
 
 
 def test_slack_scan():
@@ -40,13 +77,21 @@ def test_slack_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="slack_scan",
+        report_file=report_path("slack"),
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_slack_analyze():
+    """Test AI analysis of the existing Slack scan report"""
+    return analyze_report("slack")
 
 
 def test_asana_scan():
@@ -62,13 +107,21 @@ def test_asana_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="asana_scan",
+        report_file=report_path("asana"),
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_asana_analyze():
+    """Test AI analysis of the existing Asana scan report"""
+    return analyze_report("asana")
 
 
 def test_zendesk_scan():
@@ -87,15 +140,23 @@ def test_zendesk_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="zendesk_scan",
+        report_file=report_path("zendesk"),
         server=server,
         email=email,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_zendesk_analyze():
+    """Test AI analysis of the existing Zendesk scan report"""
+    return analyze_report("zendesk")
 
 
 def test_github_scan():
@@ -115,16 +176,24 @@ def test_github_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="github_scan",
+        report_file=report_path("github"),
         owner=owner,
         repo=repo,
         branch=branch,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_github_analyze():
+    """Test AI analysis of the existing GitHub scan report"""
+    return analyze_report("github")
 
 
 def test_gitlab_scan():
@@ -146,18 +215,26 @@ def test_gitlab_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="gitlab_scan",
+        report_file=report_path("gitlab"),
         server=server,
         owner=owner,
         repo=repo,
         branch=branch,
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1",
         scope=scope
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_gitlab_analyze():
+    """Test AI analysis of the existing GitLab scan report"""
+    return analyze_report("gitlab")
 
 
 def test_wrike_scan():
@@ -173,13 +250,21 @@ def test_wrike_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="wrike_scan",
+        report_file=report_path("wrike"),
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_wrike_analyze():
+    """Test AI analysis of the existing Wrike scan report"""
+    return analyze_report("wrike")
 
 
 def test_linear_scan():
@@ -195,13 +280,21 @@ def test_linear_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="linear_scan",
+        report_file=report_path("linear"),
         api_key=api_key,
         debug=True,
+        ai_analysis=AI_ANALYSIS,
         report_format="n0s1"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_linear_analyze():
+    """Test AI analysis of the existing Linear scan report"""
+    return analyze_report("linear")
 
 
 def test_jira_scan():
@@ -221,16 +314,24 @@ def test_jira_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="jira_scan",
+        report_file=report_path("jira"),
         server=server,
         email=email,
         api_key=api_key,
         scope=scope,
         debug=True,
-        report_format="sarif"
+        ai_analysis=AI_ANALYSIS,
+        # report_format="sarif"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_jira_analyze():
+    """Test AI analysis of the existing Jira scan report"""
+    return analyze_report("jira")
 
 
 def test_confluence_scan():
@@ -250,16 +351,24 @@ def test_confluence_scan():
 
     scanner_instance = scanner.SecretScanner(
         target="confluence_scan",
+        report_file=report_path("confluence"),
         server=server,
         email=email,
         api_key=api_key,
         scope=scope,
         debug=True,
-        report_format="sarif"
+        ai_analysis=AI_ANALYSIS,
+        # report_format="sarif"
     )
     result = scanner_instance.scan()
     print(f"Result: {result}")
+    scanner_instance.save_report()
     return result
+
+
+def test_confluence_analyze():
+    """Test AI analysis of the existing Confluence scan report"""
+    return analyze_report("confluence")
 
 
 def test_analyze_with_uuid():
@@ -310,35 +419,52 @@ def test_analyze_with_report_file():
     return {"status": "completed"}
 
 
+PLATFORMS = [
+    ("Local", "local", test_local_scan, test_local_analyze),
+    ("Slack", "slack", test_slack_scan, test_slack_analyze),
+    ("Asana", "asana", test_asana_scan, test_asana_analyze),
+    ("Zendesk", "zendesk", test_zendesk_scan, test_zendesk_analyze),
+    ("GitHub", "github", test_github_scan, test_github_analyze),
+    ("GitLab", "gitlab", test_gitlab_scan, test_gitlab_analyze),
+    ("Wrike", "wrike", test_wrike_scan, test_wrike_analyze),
+    ("Linear", "linear", test_linear_scan, test_linear_analyze),
+    ("Jira", "jira", test_jira_scan, test_jira_analyze),
+    ("Confluence", "confluence", test_confluence_scan, test_confluence_analyze),
+]
+
+
 def run_all_tests():
-    """Run all platform tests"""
+    """Run all platform tests.
+
+    ANALYZE_AI_RESULTS=True: analyze the existing per-platform report files (no scans).
+    ANALYZE_AI_RESULTS=False: scan every platform (with --ai-analysis when AI_ANALYSIS=True).
+    """
     print("\n" + "="*60)
     print("N0S1 SCANNER - COMPREHENSIVE PLATFORM TESTS")
+    print(f"AI_ANALYSIS={AI_ANALYSIS} | ANALYZE_AI_RESULTS={ANALYZE_AI_RESULTS}")
     print("="*60)
 
-    tests = [
-        ("Local Scan", test_local_scan),
-        ("Slack Scan", test_slack_scan),
-        ("Asana Scan", test_asana_scan),
-        ("Zendesk Scan", test_zendesk_scan),
-        ("GitHub Scan", test_github_scan),
-        ("GitLab Scan", test_gitlab_scan),
-        ("Wrike Scan", test_wrike_scan),
-        ("Linear Scan", test_linear_scan),
-        ("Jira Scan", test_jira_scan),
-        ("Confluence Scan", test_confluence_scan),
-        ("Analyze (UUID)", test_analyze_with_uuid),
-        ("Analyze (File)", test_analyze_with_report_file),
-    ]
+    if ANALYZE_AI_RESULTS:
+        tests = [(f"{label} Analyze", analyze_func) for label, _, _, analyze_func in PLATFORMS]
+    else:
+        tests = [(f"{label} Scan", scan_func) for label, _, scan_func, _ in PLATFORMS]
+        tests += [
+            ("Analyze (UUID)", test_analyze_with_uuid),
+            ("Analyze (File)", test_analyze_with_report_file),
+        ]
 
     results = {}
     for test_name, test_func in tests:
         try:
             result = test_func()
-            if isinstance(result, dict):
-                results[test_name] = f"PASSED | Total findings: [{len(result.get('findings', []))}]"
-            elif result is None:
+            if result is None:
                 results[test_name] = "SKIPPED"
+            elif result == "error":
+                results[test_name] = "FAILED: analyze returned error"
+            elif isinstance(result, str):
+                results[test_name] = f"PASSED | Analyze status: [{result}]"
+            elif isinstance(result, dict):
+                results[test_name] = f"PASSED | Total findings: [{len(result.get('findings', []))}]"
             else:
                 results[test_name] = "PASSED"
         except Exception as e:
@@ -356,21 +482,13 @@ def run_all_tests():
 
 
 def run_single_test(platform):
-    """Run a single platform test"""
-    test_map = {
-        "local": test_local_scan,
-        "slack": test_slack_scan,
-        "asana": test_asana_scan,
-        "zendesk": test_zendesk_scan,
-        "github": test_github_scan,
-        "gitlab": test_gitlab_scan,
-        "wrike": test_wrike_scan,
-        "linear": test_linear_scan,
-        "jira": test_jira_scan,
-        "confluence": test_confluence_scan,
-        "analyze_uuid": test_analyze_with_uuid,
-        "analyze_file": test_analyze_with_report_file,
-    }
+    """Run a single platform test: <platform> scans, <platform>_analyze analyzes its report"""
+    test_map = {}
+    for _, key, scan_func, analyze_func in PLATFORMS:
+        test_map[key] = scan_func
+        test_map[f"{key}_analyze"] = analyze_func
+    test_map["analyze_uuid"] = test_analyze_with_uuid
+    test_map["analyze_file"] = test_analyze_with_report_file
 
     platform_lower = platform.lower()
     if platform_lower in test_map:

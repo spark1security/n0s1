@@ -188,8 +188,30 @@ def init_argparse() -> argparse.ArgumentParser:
         help=(
             "When used with --ai-analysis, poll the backend until analysis completes or MINUTES elapse "
             "(default 30 when --wait is given without a value). "
-            "Exits 0 on success, 1 on error/timeout, 2 if still pending."
+            "Exits 0 on success, 1 on error/timeout or if the analysis was cancelled or expired, "
+            "2 if still pending."
         ),
+    )
+    parent_parser.add_argument(
+        "--revoke",
+        dest="revoke",
+        action="append",
+        metavar="FINDING_ID",
+        help="With the analyze command: approve revoking the live credential of this finding (repeatable). "
+             "Revocation is permanent; requires --confirm-revoke and a backend with revocation enabled.",
+    )
+    parent_parser.add_argument(
+        "--confirm-revoke",
+        dest="confirm_revoke",
+        action="store_true",
+        help="Confirm the revocations requested with --revoke. Without it, only the warning is shown.",
+    )
+    parent_parser.add_argument(
+        "--cancel",
+        dest="cancel",
+        action="store_true",
+        help="With the analyze command: cancel the AI analysis of --report-uuid. Verdicts already computed "
+             "are kept; the credentials stored on the backend for the report are deleted.",
     )
     parent_parser.add_argument(
         "--allow-secret-upload",
@@ -429,6 +451,9 @@ def main():
     secret_scanner.set(config_file=args.config_file)
     secret_scanner.set(n0s1_token=getattr(args, "n0s1_api_key", None))
     secret_scanner.set(wait=getattr(args, "wait", None))
+    secret_scanner.set(revoke=getattr(args, "revoke", None) or [],
+                       confirm_revoke=bool(getattr(args, "confirm_revoke", False)))
+    secret_scanner.set(cancel=bool(getattr(args, "cancel", False)))
     secret_scanner.set(allow_secret_upload=getattr(args, "allow_secret_upload", False))
     secret_scanner.set(report_uuid=getattr(args, "report_uuid", None))
 
@@ -492,8 +517,8 @@ def main():
         else:
             status = secret_scanner.analyze()
         # Exit codes: 0 = success, 1 = real error/timeout, 2 = pending (retry needed)
-        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "submitted"}
-        _ERROR = {"error", "failed", "timeout"}
+        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch", "submitted"}
+        _ERROR = {"error", "failed", "timeout", "cancelled", "expired"}
         if status in _ERROR:
             sys.exit(1)
         elif status in _PENDING:

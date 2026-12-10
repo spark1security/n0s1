@@ -823,5 +823,80 @@ class TestAnalyzeReport(unittest.TestCase):
         self.assertIn("again", result.message.lower())
 
 
+
+# ---------------------------------------------------------------------------
+# get_scan_status asks the backend for scans this process doesn't know
+# ---------------------------------------------------------------------------
+
+class TestGetScanStatusFromBackend(unittest.TestCase):
+    UUID = "f0fd6888-ab8f-48a6-a25d-022e34aa9e6d"
+
+    def setUp(self):
+        from n0s1.mcp_tools import tools as _tools
+        self.tools = _tools
+        with _tools._store_lock:
+            _tools._scan_store.pop(self.UUID, None)
+        self.client = MagicMock()
+        patcher = patch.object(_tools.spark1, "Spark1", return_value=self.client)
+        self.spark1_cls = patcher.start()
+        self.addCleanup(patcher.stop)
+        env = patch.dict(os.environ, {"N0S1_TOKEN": "tok"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _status(self, ctx=None):
+        return self.tools.get_scan_status(self.UUID, ctx=ctx or ToolContext())
+
+    def test_unknown_uuid_reports_the_backend_state(self):
+        self.client.get_scan_status.return_value = {"status": "complete", "ai_analysis_status": "cancelled"}
+        result = self._status()
+        self.assertEqual((result.status, result.ai_analysis_status), ("complete", "cancelled"))
+        self.spark1_cls.assert_called_once_with(token_auth="tok")
+
+    def test_stale_failure_is_reported_as_expired(self):
+        self.client.get_scan_status.return_value = {"status": "complete", "ai_analysis_status": "failed",
+                                                    "ai_failure_reason": "stale"}
+        self.assertEqual(self._status().ai_analysis_status, "expired")
+
+    def test_unknown_everywhere_is_still_pending(self):
+        self.client.get_scan_status.return_value = None
+        result = self._status()
+        self.assertEqual((result.status, result.ai_analysis_status), ("pending", None))
+
+    def test_without_a_token_the_backend_is_not_asked(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self._status().status, "pending")
+        self.spark1_cls.assert_not_called()
+
+    def test_http_transport_never_asks_the_backend_over_http(self):
+        self._status(ToolContext(user_id="u1"))
+        self.spark1_cls.assert_not_called()
+
+    def test_no_context_never_asks_the_backend(self):
+        self.assertEqual(self.tools.get_scan_status(self.UUID, ctx=None).status, "pending")
+        self.spark1_cls.assert_not_called()
+
+    def test_scan_running_in_this_process_uses_the_store(self):
+        with self.tools._store_lock:
+            self.tools._scan_store[self.UUID] = MagicMock(status="running", ai_analysis_status=None)
+        try:
+            self.assertEqual(self._status().status, "running")
+            self.spark1_cls.assert_not_called()
+        finally:
+            with self.tools._store_lock:
+                self.tools._scan_store.pop(self.UUID, None)
+
+
+class TestAnalyzeReportSkippedMessage(unittest.TestCase):
+    def test_scan_without_ai_analysis_explains_why(self):
+        from n0s1.mcp_tools import tools as _tools
+        with patch.object(_tools._scanner, "SecretScanner") as scanner_cls:
+            scanner_cls.return_value.analyze.return_value = "skipped"
+            result = _tools.analyze_report("u-1", n0s1_token="tok", ctx=ToolContext())
+        self.assertEqual(result.ai_analysis_status, "skipped")
+        self.assertIn("uploaded without AI analysis", result.message)
+        self.assertNotIn("Unknown status", result.message)
+
+
 if __name__ == "__main__":
     unittest.main()

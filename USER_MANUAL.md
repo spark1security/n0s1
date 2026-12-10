@@ -8,6 +8,8 @@ Complete guide for using the n0s1 secret scanner tool.
 - [Global Options](#global-options)
 - [Platform Commands](#platform-commands)
 - [AI Analysis](#ai-analysis)
+  - [`analyze` command reference](#analyze-command-reference)
+  - [Revoking a live credential](#revoking-a-live-credential)
 - [Advanced Features](#advanced-features)
   - [Reducing False Positives](#reducing-false-positives)
   - [MCP Server](#mcp-server)
@@ -47,6 +49,7 @@ These options work with all scan commands and should be specified **before** the
 **`--regex-file <path>`**
 - Specify a custom .yaml or .toml file containing regex patterns for secret detection
 - Use this to customize what patterns are considered secrets
+- See [Using Custom Regex Patterns](#using-custom-regex-patterns) for the file format
 - Example: `--regex-file /path/to/custom-regex.yaml`
 
 **`--config-file <path>`**
@@ -57,6 +60,7 @@ These options work with all scan commands and should be specified **before** the
 
 **`--report-file <path>`**
 - Specify where to save the scan results
+- With the `analyze` command, the same file is rewritten on every call with the backend's latest view of the analysis (see [`analyze` command reference](#analyze-command-reference))
 - Example: `--report-file ./scan-results.json`
 
 **`--report-format <format>`**
@@ -100,7 +104,7 @@ These options work with all scan commands and should be specified **before** the
 
 **`--wait [MINUTES]`**
 - When used with `--ai-analysis`, block until AI analysis completes or `MINUTES` elapse (default 30 when `--wait` is given without a value).
-- Polls the backend every 30 seconds and logs progress. Useful for CI/CD pipelines that cannot implement their own retry loop.
+- Polls the backend at the interval it suggests (never more often than every 5 seconds; every 30 seconds with older backends) and logs progress. Keeps polling while the backend reports the analysis as queued or running. Useful for CI/CD pipelines that cannot implement their own retry loop.
 - Exits 0 on success, 1 on error/timeout, 2 if still pending.
 
 **`--n0s1-api-key <key>`**
@@ -451,14 +455,22 @@ n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file repor
 
 ```bash
 n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--wait [MINUTES]]
+             [--revoke <finding-id> ... --confirm-revoke] [--cancel]
 ```
 
 **Options:**
 
 - `--report-uuid <uuid>` — UUID of the report to analyze. If the backend is waiting for the client to execute HTTP validators, this triggers that step automatically. (This is a global option — when passed to a scan command it also assigns that UUID to the newly created report.)
-- `--report-file <path>` — Path to a local report JSON file. Used to read the UUID and to inject real credentials during step 2. Also updated in-place when analysis completes.
+- `--report-file <path>` — Path to a local report JSON file. Used to read the UUID and to inject real credentials when the backend is waiting for the client. Whenever the file exists it is loaded, also when `--report-uuid` is given; it is ignored if its `uuid` belongs to another report. Without `--allow-secret-upload` the encrypted secrets live only in this file, so pass both `--report-uuid` and `--report-file`.
 - `--n0s1-api-key <key>` — n0s1 API key (or set `N0S1_TOKEN`).
-- `--wait [MINUTES]` — Block until analysis completes or `MINUTES` elapse (default 30 when `--wait` is given without a value). Polls the backend every 30 seconds and logs progress. Useful for CI/CD pipelines that cannot implement their own retry loop.
+- `--wait [MINUTES]` — Block until analysis completes or `MINUTES` elapse (default 30 when `--wait` is given without a value). Polls at the interval the backend suggests (minimum 5 seconds; 30 seconds with older backends) and logs progress. Useful for CI/CD pipelines that cannot implement their own retry loop.
+- `--revoke <finding-id>` — Approve revoking the live credential of this finding. Repeat the flag for several findings. Requires `--confirm-revoke`; see [Revoking a live credential](#revoking-a-live-credential).
+- `--confirm-revoke` — Confirm the revocations requested with `--revoke`. Without it, `analyze` only prints the warning and approves nothing.
+- `--cancel` — Cancel the report's AI analysis instead of advancing it; see [Cancelling an AI analysis](#cancelling-an-ai-analysis). Can't be combined with `--revoke`.
+
+**The report file is kept in sync.** Every `analyze` call rewrites `--report-file` (atomically) with the backend's current view: `n0s1_tasks` for the report and `ai_report`, `leak_status` and `leak_reason` for each finding. Data that exists only locally is kept, and plaintext secrets are never written. Read this file to decide whether to call `analyze` again.
+
+**Secrets are used once per key.** Each report's encrypted secrets are tied to a one-time key. After a validation step, secrets still needed for a later step (analysis or revocation) are encrypted again under a new key; the others are dropped. If the key was already used or has expired, `analyze` skips those findings and asks you to run a new scan.
 
 **Status values printed during the workflow:**
 
@@ -467,18 +479,52 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 | `pending` | Queued; backend is generating request templates |
 | `waiting_client` | Templates ready; `analyze` will execute them automatically |
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
+| `pending_step4_batch` | Backend is computing verdicts (batch in flight); call again later |
 | `complete` | Verdicts written; report file updated |
 | `failed` | Unrecoverable error |
+| `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
+| `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
+| `skipped` | The report was uploaded without AI analysis, so there is nothing to advance. AI analysis can't be added to an existing report: run a new scan with `--ai-analysis` |
 
 **Exit codes:**
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Analysis complete (or successfully submitted/advanced) |
-| `1` | Real error — misconfiguration, HTTP failure, AI analysis `failed`, or `--wait` timeout elapsed |
+| `0` | Analysis complete (or successfully submitted/advanced), `--cancel` cancelled it, or nothing to advance (`skipped`) |
+| `1` | Real error — misconfiguration, HTTP failure, AI analysis `failed`, `expired` or `cancelled`, a refused `--cancel`, or `--wait` timeout elapsed |
 | `2` | Analysis still pending — backend not ready yet; call again to retry |
 
 Exit code `2` is the machine-readable signal for "not ready yet." Automated workflows can branch on it without parsing log output.
+
+### Revoking a live credential
+
+When the AI analysis finds a credential that still works and the detection rule knows how to revoke it, the finding's `ai_report` offers a revocation. Revocation is **permanent**: the credential stops working for everyone who uses it, including legitimate services.
+
+```bash
+# Shows the warning only; nothing is revoked
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file report.json \
+  --revoke <finding-id>
+
+# Approves the revocation
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file report.json \
+  --revoke <finding-id> --revoke <another-finding-id> --confirm-revoke
+```
+
+The approval is recorded on the backend. The revocation request runs, once, with the real credential on this or the next `analyze` call, and the validation requests run again to confirm the credential no longer works. All responses are redacted before they are stored or uploaded. Findings that can still be revoked keep their encrypted secret until revocation is no longer possible.
+
+Revocation is only available from the CLI and the SDK, not from the MCP `analyze_report` tool. The MCP tool never sends a revocation either: while one is approved for a report, it skips the validation step, sends nothing and returns `revocation_pending`. Run `n0s1 analyze` yourself to send it.
+
+### Cancelling an AI analysis
+
+Stop a report's AI analysis, for example one you started by mistake or no longer need:
+
+```bash
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --cancel
+```
+
+The backend cancels any AI work still queued, and nothing tests the report's credentials after that. Findings that already had a verdict keep it; the others stay unvalidated. The credentials the backend stored for the report are deleted. You can also cancel from the scan page in the dashboard.
+
+The backend refuses (exit code `1`) when the analysis already finished, or while a revocation is queued or running. Cancelling a report that is already cancelled succeeds. Afterwards, `analyze` reports the status `cancelled` and exits with `1`, and `--wait` stops polling. A cancelled analysis isn't restarted by `analyze`: to validate the credentials, run a new scan with `--ai-analysis`.
 
 ### Automating `analyze` in CI/CD
 
@@ -577,18 +623,34 @@ Per-rule `allowlists` entries (inside individual rules in the `rules:` list) wor
 
 ### Using Custom Regex Patterns
 
-Create a custom regex file to detect organization-specific secrets:
+Create a custom regex file to detect organization-specific secrets. It uses the same format as the default [`regex.yaml`](src/n0s1/config/regex.yaml): a `rules` list and an optional global `allowlist` (see [Reducing False Positives](#reducing-false-positives)).
 
 ```yaml
 # custom-regex.yaml
-patterns:
-  - name: "Company API Key"
-    regex: "COMP-[A-Z0-9]{32}"
-    severity: "high"
-  - name: "Internal Token"
-    regex: "INT_TOK_[a-f0-9]{40}"
-    severity: "critical"
+rules:
+  - id: company-api-key
+    description: Company API key
+    regex: COMP-[A-Z0-9]{32}
+    example: COMP-0123456789ABCDEFGHIJKLMNOPQRSTUV
+  - id: internal-token
+    description: Internal service token
+    regex: (?i)token\s*[:=]\s*(INT_TOK_[a-f0-9]{40})
+    secretGroup: 1
+    example: token = INT_TOK_0123456789abcdef0123456789abcdef01234567
 ```
+
+| Key | Required | Purpose |
+|---|---|---|
+| `id` | Yes | Rule identifier, shown in findings and comments |
+| `regex` | Yes | Pattern that detects the secret. Rules run in file order, so list specific rules before generic ones |
+| `description` | No | Shown in findings and comments |
+| `example` | Recommended | A fake value the pattern matches. It replaces the real secret in the masked text sent for AI analysis, and the validation requests use it to know where the credential goes. Without it the secret is replaced by `<REDACTED>` |
+| `secretGroup` | No | Capture group holding the secret itself, when the pattern also matches surrounding text (`key = "..."`). Defaults to the first non-empty group |
+| `allowlists` | No | Per-rule exclusions: `- regexes: [...]` checked against the scanned text |
+
+Each scanned field can produce several findings: every secret in it is reported. When several rules match the same secret, the earlier rule wins unless a later rule captures the same token plus more (for example, a longer token format).
+
+The default ruleset is generated from the [BetterLeaks](https://github.com/betterleaks/betterleaks) configuration with `src/n0s1/config/generate_regex_yaml.py`, which also copies each rule's `validate`, `analyze` and `revoke` expressions used by AI analysis.
 
 Use it with:
 ```bash
@@ -631,7 +693,7 @@ n0s1 jira_scan --post-comment --label "security-bot-v1" --contact-help "security
 ```
 
 This will:
-- Post comments on tickets with detected secrets
+- Post comments on tickets with detected secrets (one comment per scanned field, listing every secret found in it)
 - Include contact information for help
 - Suggest using the specified secret manager
 - Use the label to avoid duplicate comments
@@ -667,8 +729,8 @@ Use `--scope project` instead of `--scope user` to limit the server to the curre
 | `scan_linear` | Scan Linear issues for leaked secrets |
 | `scan_asana` | Scan Asana tasks for leaked secrets |
 | `scan_wrike` | Scan Wrike tasks for leaked secrets |
-| `scan_local` | Scan a local filesystem path for leaked secrets |
-| `get_scan_status` | Return the current status of a previously started scan |
+| `scan_local` | Scan a local filesystem path for leaked secrets. Sends nothing without `N0S1_TOKEN`; with it, the redacted report is uploaded to the n0s1 backend. No AI analysis: use `n0s1 local_scan --ai-analysis` |
+| `get_scan_status` | Return the current status of a scan, including `ai_analysis_status`. For a completed scan or one the server didn't start, asks the n0s1 backend when an API key is set (`n0s1_api_key` or `N0S1_TOKEN`) |
 | `get_scan_findings` | Return a paginated list of findings for a completed scan |
 | `analyze_report` | Submit or advance async AI analysis for a previously uploaded report |
 
@@ -691,7 +753,7 @@ Submit a report for AI analysis, or advance an in-progress analysis to the next 
 | `report_uuid` | Yes | UUID returned by a `scan_*` tool or a previous `analyze_report` call |
 | `n0s1_api_key` | No | n0s1 API key; overrides `N0S1_TOKEN` env var |
 | `report_file` | No | Path to local report JSON file — required when status is `"waiting_client"` so real credentials can be injected into HTTP validator requests |
-| `wait_minutes` | No | Block until analysis completes or this many minutes elapse (default 30 when provided without a value). Returns `ai_analysis_status="timeout"` if the deadline is reached |
+| `wait_minutes` | No | Block until analysis completes or this many minutes elapse (default 30 when provided without a value). Polls at the interval the backend suggests, else every 30 seconds. Returns `ai_analysis_status="timeout"` if the deadline is reached |
 
 **Returned `ai_analysis_status` values:**
 
@@ -700,8 +762,15 @@ Submit a report for AI analysis, or advance an in-progress analysis to the next 
 | `pending` | Queued; backend is generating request templates |
 | `waiting_client` | Templates ready; call again with `report_file` to execute HTTP validators |
 | `pending_verdict` | Client responses uploaded; backend is computing verdicts |
+| `pending_step4_batch` | Backend is computing verdicts (batch in flight); call again later |
 | `complete` | Verdicts written to report |
 | `failed` | Unrecoverable error |
+| `expired` | The backend gave up waiting for the validation step to run (7 days by default) |
+| `cancelled` | The AI analysis was cancelled, from the dashboard or with `n0s1 analyze --cancel` |
+| `revocation_pending` | A credential revocation is approved for this report. Nothing was sent: run `n0s1 analyze` yourself |
+| `skipped` | The scan was uploaded without AI analysis; nothing to advance. Run a new scan with `ai_analysis=true` |
+
+Revoking credentials is not available through MCP, and `analyze_report` never sends an approved revocation; use `n0s1 analyze --revoke` (see [Revoking a live credential](#revoking-a-live-credential)).
 
 #### AI analysis workflow via MCP
 
@@ -827,6 +896,11 @@ echo "All scans complete. Review report files."
 **SSL Certificate Errors**
 - For self-signed certificates in test environments: `--insecure` (not recommended for production)
 - Ensure system certificates are up to date
+
+**AI analysis: "the one-time report key ... was already used or expired"**
+- The encrypted secrets in the report can no longer be decrypted, so those findings were not validated
+- Run a new scan with `--ai-analysis` to validate them
+- Without `--allow-secret-upload`, pass the same `--report-file` to every `analyze` call: it holds the secrets re-encrypted for the next step
 
 **No Results Found**
 - Verify you have access to the resources being scanned

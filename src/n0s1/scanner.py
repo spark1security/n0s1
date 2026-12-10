@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import logging
 import json
@@ -71,6 +72,66 @@ report_uuid_default_value = None
 n0s1_token_default_value = None
 wait_default_value = None
 allow_secret_upload_default_value = False
+revoke_default_value = None
+confirm_revoke_default_value = False
+cancel_default_value = False
+run_revocations_default_value = True
+
+# Report fields owned by the n0s1 backend. On every `analyze` call they are
+# copied from the backend's report into the local report file, which is the
+# client-side source of truth (see n0s1_tasks in the backend report schema).
+_SERVER_OWNED_REPORT_KEYS = ("n0s1_tasks",)
+_SERVER_OWNED_FINDING_KEYS = ("ai_report", "leak_status", "leak_reason")
+_ACTIVE_TASK_STATES = ("queued", "running")
+_MIN_POLL_SECONDS = 5
+
+
+def _merge_server_fields(local_report, remote_report, n0s1_tasks=None):
+    """Return the local report with the backend-owned fields refreshed.
+
+    The local report stays the base, so local-only data is kept. Only the
+    server-owned per-finding fields and top-level keys are taken from the
+    backend; secrets (sensitive_secret) are never copied.
+    """
+    if not isinstance(remote_report, dict):
+        remote_report = {}
+    if not isinstance(local_report, dict) or not local_report:
+        merged = copy.deepcopy(remote_report)
+        for finding in (merged.get("findings") or {}).values() if isinstance(merged.get("findings"), dict) else []:
+            if isinstance(finding, dict):
+                finding.pop("sensitive_secret", None)
+    else:
+        merged = copy.deepcopy(local_report)
+        local_findings = merged.get("findings")
+        remote_findings = remote_report.get("findings")
+        if isinstance(local_findings, dict) and isinstance(remote_findings, dict):
+            for finding_id, remote_finding in remote_findings.items():
+                local_finding = local_findings.get(finding_id)
+                if not isinstance(local_finding, dict) or not isinstance(remote_finding, dict):
+                    continue
+                for key in _SERVER_OWNED_FINDING_KEYS:
+                    if key in remote_finding:
+                        local_finding[key] = copy.deepcopy(remote_finding[key])
+    for key in _SERVER_OWNED_REPORT_KEYS:
+        value = remote_report.get(key)
+        if key == "n0s1_tasks" and n0s1_tasks is not None:
+            value = n0s1_tasks
+        if value is not None:
+            merged[key] = copy.deepcopy(value)
+        else:
+            merged.pop(key, None)  # backend no longer publishes it: don't keep a stale copy
+    return merged
+
+
+def _revocation_approved(report: dict) -> bool:
+    """True if any finding has a revocation approved or being sent (backend projection)."""
+    findings = (report or {}).get("findings") or {}
+    for finding in (findings.values() if isinstance(findings, dict) else findings):
+        state = (((finding or {}).get("ai_report") or {}).get("revocation") or {}).get("state")
+        if state in ("approved", "executing"):
+            return True
+    return False
+
 
 class SecretScanner():
     def __init__(self, target=None, regex_file=regex_file_default_value, config_file=config_file_default_value,
@@ -85,7 +146,9 @@ class SecretScanner():
                  email=email_default_value, owner=owner_default_value, repo=repo_default_value,
                  branch=branch_default_value, scan_path=scan_path_default_value,
                  report_uuid=report_uuid_default_value, n0s1_token=n0s1_token_default_value,
-                 wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value):
+                 wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
+                 revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
+                 cancel=cancel_default_value, run_revocations=run_revocations_default_value):
         global n0s1_version
         self.logging_function = log_message
 
@@ -119,7 +182,13 @@ class SecretScanner():
         self.report_uuid = None
         self.n0s1_token = None
         self.wait = None
+        self.revoke_findings = []
+        self.confirm_revoke = False
+        self.cancel = False
+        self.run_revocations = True
         self.allow_secret_upload = False
+        self.last_ai_task_state = None
+        self.last_next_poll_after = None
 
         self.regex_config = None
         self.cfg = None
@@ -137,14 +206,16 @@ class SecretScanner():
                        "scan_date": {"timestamp": datetime_now_obj.timestamp(), "date_utc": date_utc},
                        "regex_config": {}, "findings": {}}
 
-        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload)
+        self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
+                 run_revocations=run_revocations)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
             skip_comment=None, show_matched_secret_on_logs=None, ai_analysis=None, private=None, debug=None, secret_manager=None,
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
-            n0s1_token=None, wait=None, allow_secret_upload=None):
+            n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
+            cancel=None, run_revocations=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -214,6 +285,18 @@ class SecretScanner():
             self.wait = wait
         if allow_secret_upload is not None:
             self.allow_secret_upload = allow_secret_upload
+        if revoke is not None:
+            # Finding IDs whose live credential analyze() approves revoking (needs confirm_revoke).
+            self.revoke_findings = [revoke] if isinstance(revoke, str) else list(revoke)
+        if confirm_revoke is not None:
+            self.confirm_revoke = bool(confirm_revoke)
+        if cancel is not None:
+            # analyze() cancels the report's AI analysis instead of advancing it.
+            self.cancel = bool(cancel)
+        if run_revocations is not None:
+            # False (MCP): analyze() never sends an approved revocation, so it doesn't run
+            # the client step while one is approved; the user runs `n0s1 analyze` instead.
+            self.run_revocations = bool(run_revocations)
 
         DEBUG = self.debug
 
@@ -420,6 +503,38 @@ class SecretScanner():
         return {}
 
     def report_leaked_secret(self, scan_text_result):
+        return self.report_leaked_secrets([scan_text_result])
+
+    def report_leaked_secrets(self, scan_text_results):
+        """Record every finding of one scanned text, then post a single comment listing them all."""
+        if not scan_text_results:
+            return True
+        finding_infos = [self._record_finding(result) for result in scan_text_results]
+        first = scan_text_results[0]
+        post_comment = first.get("scan_arguments", {}).get("post_comment", False)
+        if post_comment:
+            issue_id = first.get("ticket_data", {}).get("issue_id", "")
+            url = first.get("ticket_data", {}).get("url", "")
+            comment_template = self.cfg.get("comment_params", {}).get("message_template", "")
+            bot_name = self.cfg.get("comment_params", {}).get("bot_name", "bot")
+            secret_manager = first.get("scan_arguments", {}).get("secret_manager", "")
+            contact_help = first.get("scan_arguments", {}).get("contact_help", "")
+            label = first.get("scan_arguments", {}).get("label", "")
+            format_variables = ["finding_info", "bot_name", "secret_manager", "contact_help", "label"]
+            for variable in format_variables:
+                if comment_template.find(variable) == -1:
+                    comment_template += f"\n{variable}: {{{variable}}}"
+            comment = comment_template.format(finding_info="\n\n".join(finding_infos), bot_name=bot_name,
+                                              secret_manager=secret_manager,
+                                              contact_help=contact_help, label=label)
+            if self.controller.get_name().lower() == "Slack".lower():
+                comment = comment + f"\nLeak source: {url}"
+
+            return self.controller.post_comment(issue_id, comment)
+        return True
+
+    def _record_finding(self, scan_text_result):
+        """Log one finding and add it to the reports; return its finding_info text for the comment."""
         snippet_text = scan_text_result.get("snippet_text", "")
         sanitized_secret = scan_text_result.get("sanitized_secret", "")
         mocked_secret = scan_text_result.get("mocked_secret", "")
@@ -430,8 +545,6 @@ class SecretScanner():
         platform = scan_text_result.get("ticket_data", {}).get("platform", "")
         field = scan_text_result.get("ticket_data", {}).get("field", "")
         url = scan_text_result.get("ticket_data", {}).get("url", "")
-        issue_id = scan_text_result.get("ticket_data", {}).get("issue_id", "")
-        post_comment = scan_text_result.get("scan_arguments", {}).get("post_comment", False)
         show_matched_secret_on_logs = scan_text_result.get("scan_arguments", {}).get("show_matched_secret_on_logs",
                                                                                      False)
         line_number = scan_text_result.get("line_number", -1)
@@ -479,24 +592,7 @@ class SecretScanner():
                 self.report_sensitive_json["findings"] = {}
             self.report_sensitive_json["findings"][finding_id] = json.loads(json.dumps(new_finding))
             self.report_sensitive_json["findings"][finding_id]["sensitive_secret"] = scan_text_result.get("secret", "")
-        if post_comment:
-            comment_template = self.cfg.get("comment_params", {}).get("message_template", "")
-            bot_name = self.cfg.get("comment_params", {}).get("bot_name", "bot")
-            secret_manager = scan_text_result.get("scan_arguments", {}).get("secret_manager", "")
-            contact_help = scan_text_result.get("scan_arguments", {}).get("contact_help", "")
-            label = scan_text_result.get("scan_arguments", {}).get("label", "")
-            format_variables = ["finding_info", "bot_name", "secret_manager", "contact_help", "label"]
-            for variable in format_variables:
-                if comment_template.find(variable) == -1:
-                    comment_template += f"\n{variable}: {{{variable}}}"
-            comment = comment_template.format(finding_info=finding_info, bot_name=bot_name,
-                                              secret_manager=secret_manager,
-                                              contact_help=contact_help, label=label)
-            if self.controller.get_name().lower() == "Slack".lower():
-                comment = comment + f"\nLeak source: {url}"
-
-            return self.controller.post_comment(issue_id, comment)
-        return True
+        return finding_info
 
     def get_scope_config(self):
         scope_config = None
@@ -663,20 +759,44 @@ class SecretScanner():
         report_file_path = self.report_file
         local_report = None
 
-        if not report_uuid and report_file_path:
+        if report_file_path and (not report_uuid or os.path.exists(report_file_path)):
+            # Load the local report whenever it exists: without --allow-secret-upload it is
+            # the only place the encrypted secrets live (split custody), also when
+            # --report-uuid is given.
             try:
                 with open(report_file_path) as f:
                     local_report = json.load(f)
-                report_uuid = local_report.get("uuid")
             except Exception as e:
-                self.log_message(f"Failed to read report file: {e}")
-                return "error"
+                if not report_uuid:
+                    self.log_message(f"Failed to read report file: {e}")
+                    return "error"
+                local_report = None
+            if isinstance(local_report, dict) and report_uuid and \
+                    local_report.get("uuid") not in (None, "", report_uuid):
+                self.log_message(f"Report file [{report_file_path}] belongs to report "
+                                 f"[{local_report.get('uuid')}], not [{report_uuid}]; ignoring it.")
+                local_report = None
+            if not report_uuid and isinstance(local_report, dict):
+                report_uuid = local_report.get("uuid")
 
         if not report_uuid and not local_report:
             self.log_message("Provide a report UUID or a report file.")
             return "error"
 
         n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
+
+        if self.cancel:
+            if self.revoke_findings:
+                self.log_message("--cancel and --revoke can't be used together.")
+                return "error"
+            if not report_uuid:
+                self.log_message("--cancel needs the report UUID: pass --report-uuid, or a report file that has one.")
+                return "error"
+            return self._cancel_analysis(n0s1_pro, report_uuid)
+
+        if report_uuid and self.revoke_findings:
+            if not self._approve_revocations(n0s1_pro, report_uuid):
+                return "error"
 
         if report_uuid:
             status_data = n0s1_pro.get_scan_status(report_uuid)
@@ -685,6 +805,8 @@ class SecretScanner():
                 return "error"
 
             ai_status = status_data.get("ai_analysis_status")
+            n0s1_tasks = status_data.get("n0s1_tasks")
+            self._record_tasks(n0s1_tasks)
 
             if ai_status == "waiting_client":
                 remote_report = status_data.get("report")
@@ -692,24 +814,52 @@ class SecretScanner():
                     self.log_message("Backend returned no report data.")
                     return "error"
 
+                # Custody: with --allow-secret-upload the backend holds the ciphertext
+                # (and the key); otherwise the ciphertext lives only in the local
+                # report and the backend only holds the key (split custody).
+                backend_custody = bool(spark1._has_sensitive_secrets(remote_report))
                 target_report = local_report
-                if not target_report or spark1._has_sensitive_secrets(remote_report):
+                if not target_report or backend_custody:
                     target_report = remote_report
                 else:
-                    # Insert ["ai_report"] in target_report report if missing
+                    # ai_report is server-owned: always take the backend's copy, so later
+                    # rounds (e.g. analysis requests) reach the local report too.
                     findings = target_report.get("findings", {})
                     for f in findings:
-                        if "ai_report" not in target_report["findings"][f]:
-                            if f in remote_report.get("findings", {}):
-                                if "ai_report" in remote_report["findings"][f]:
-                                    target_report["findings"][f]["ai_report"] = remote_report["findings"][f]["ai_report"]
+                        if "ai_report" in remote_report.get("findings", {}).get(f, {}):
+                            target_report["findings"][f]["ai_report"] = copy.deepcopy(
+                                remote_report["findings"][f]["ai_report"])
 
                 if "uuid" not in target_report or not target_report["uuid"] or len(str(target_report["uuid"])) <= 0:
                     target_report["uuid"] = report_uuid
 
+                if not self.run_revocations and _revocation_approved(remote_report):
+                    # The client step would also send the approved revocation.
+                    self.log_message(
+                        f"A credential revocation is approved for report [{report_uuid}]. It runs when you run "
+                        f"`n0s1 analyze --report-uuid {report_uuid}` yourself, not through MCP. "
+                        f"Nothing was sent.")
+                    return "revocation_pending"
+
                 updated_report = n0s1_pro.execute_request_validators(target_report)
-                r = n0s1_pro.upload_responses(report_uuid, updated_report)
+                summary = getattr(n0s1_pro, "last_validation", None) or {}
+                if summary.get("skipped_no_key"):
+                    self.log_message(
+                        f"{summary['skipped_no_key']} finding(s) not validated: the one-time report key "
+                        f"for [{report_uuid}] was already used or expired. Run a new scan to validate them."
+                    )
+                    if not summary.get("executed"):
+                        return "error"
+                r = n0s1_pro.upload_responses(report_uuid, updated_report, include_secrets=backend_custody)
                 if r and 200 <= r.status_code < 300:
+                    if backend_custody:
+                        # The backend holds the ciphertext and its new key. Any local
+                        # copy is under the consumed key and can never be decrypted.
+                        self._save_report(report_file_path, local_report, updated_report, n0s1_tasks,
+                                          drop_local_secrets=True)
+                    else:
+                        local_base = self._keep_secrets_local(n0s1_pro, report_uuid, local_report, updated_report)
+                        self._save_report(report_file_path, local_base, updated_report, n0s1_tasks)
                     self.log_message("HTTP responses uploaded. Backend will compute verdicts.")
                     self.log_message(f"Run again to check status: n0s1 analyze --report-uuid {report_uuid}")
                     return "pending_verdict"
@@ -718,28 +868,176 @@ class SecretScanner():
                     self.log_message(f"Failed to upload responses. HTTP status: [{status_code}]")
                     return "error"
 
+            # Every other state: refresh the local report so it reflects the
+            # backend's view (n0s1_tasks, ai_report, ...). Callers decide whether
+            # to call again from the report, not from the exit code.
+            self._save_report(report_file_path, local_report, status_data.get("report"), n0s1_tasks)
+
             if ai_status == "complete":
                 self.log_message(f"AI analysis complete for report [{report_uuid}].")
-                remote_report = status_data.get("report")
-                if remote_report and report_file_path:
-                    try:
-                        with open(report_file_path, "w") as f:
-                            json.dump(remote_report, f, indent=2)
-                        self.log_message(f"Updated report saved to [{report_file_path}].")
-                    except Exception as e:
-                        self.log_message(f"Could not save report: {e}")
                 return "complete"
 
-            if ai_status in ("pending", "pending_step1_batch", "pending_verdict"):
+            if ai_status in ("pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch"):
                 self.log_message(f"AI analysis for report [{report_uuid}] in progress (status: {ai_status}). Try again later.")
                 return ai_status
+
+            if ai_status == "cancelled":
+                finished = ((n0s1_tasks or {}).get("tasks") or {}).get("ai_validation", {}).get("finished_at")
+                when = f" on {finished}" if finished else ""
+                self.log_message(f"AI analysis for report [{report_uuid}] was cancelled{when}. No credentials "
+                                 f"were tested after that. To validate them, run a new scan with --ai-analysis.")
+                return "cancelled"
+
+            if ai_status == "failed" and status_data.get("ai_failure_reason") == "stale":
+                self.log_message(f"AI analysis for report [{report_uuid}] expired: `n0s1 analyze` was not run "
+                                 f"in time. To validate the credentials, run a new scan with --ai-analysis.")
+                return "expired"
 
             if ai_status == "failed":
                 self.log_message(f"AI analysis failed for report [{report_uuid}].")
                 return "failed"
 
+            if not ai_status:
+                self.log_message(f"Report [{report_uuid}] was uploaded without AI analysis, so there is "
+                                 f"nothing to advance. To validate its credentials, run a new scan with "
+                                 f"--ai-analysis.")
+                return "skipped"
+
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
+
+    def _cancel_analysis(self, n0s1_pro, report_uuid) -> str:
+        """--cancel: stop the report's AI analysis on the backend. Returns "cancel_ok" when
+        it is cancelled (now or already), else "error"."""
+        status, body = n0s1_pro.cancel_ai_analysis(report_uuid)
+        if status == 200:
+            self.log_message(f"AI analysis for report [{report_uuid}] cancelled. Findings that already had a "
+                             f"verdict keep it; the others stay unvalidated. The credentials stored on the "
+                             f"backend for this report were deleted.")
+            return "cancel_ok"
+        if status == 409 and body.get("ai_analysis_status") == "cancelled":
+            self.log_message(f"AI analysis for report [{report_uuid}] was already cancelled.")
+            return "cancel_ok"
+        if status == 409:
+            current = body.get("ai_analysis_status")
+            detail = body.get("message") or body.get("error") or "refused by the backend"
+            suffix = f" (status: {current})" if current else ""
+            self.log_message(f"AI analysis for report [{report_uuid}] not cancelled: {detail}{suffix}")
+        elif status == 404:
+            self.log_message(f"Report [{report_uuid}] not found on backend (or this backend can't cancel "
+                             f"AI analysis).")
+        elif status in (401, 403):
+            self.log_message("Not authorized to cancel this report's AI analysis. Check your n0s1 API key.")
+        elif status is None:
+            self.log_message("Could not reach the n0s1 backend to cancel the AI analysis.")
+        else:
+            self.log_message(f"Failed to cancel the AI analysis. HTTP status: [{status}]")
+        return "error"
+
+    def _approve_revocations(self, n0s1_pro, report_uuid) -> bool:
+        """--revoke FINDING_ID [--confirm-revoke]: approve each revocation on the backend.
+        Without --confirm-revoke only the warning is shown and nothing is approved."""
+        if not self.confirm_revoke:
+            self.log_message("WARNING: " + spark1.REVOKE_WARNING)
+            self.log_message("Nothing was revoked. Re-run with --confirm-revoke to approve: "
+                             + ", ".join(self.revoke_findings))
+            return False
+        ok = True
+        for finding_id in self.revoke_findings:
+            status, body = n0s1_pro.approve_revocation(report_uuid, finding_id, confirm=True)
+            if status == 201:
+                self.log_message(f"Revocation approved for finding [{finding_id}]; it runs on this "
+                                 f"or the next analyze call. {body.get('warning', '')}")
+            elif status == 409:
+                self.log_message(f"Finding [{finding_id}] already has a revocation "
+                                 f"({(body.get('revocation') or {}).get('state')}).")
+            else:
+                ok = False
+                detail = body.get("message") or body.get("reason") or body.get("error") or status
+                self.log_message(f"Revocation not approved for finding [{finding_id}]: {detail}")
+        return ok
+
+    def _keep_secrets_local(self, n0s1_pro, report_uuid, local_report, updated_report):
+        """Split custody: store the new key on the backend (/rekey) and the new
+        ciphertext only in the local report. Returns the local report to save.
+
+        If the rekey fails, the remaining secrets are dropped locally: their old
+        key is consumed and the new one was never stored, so they're unusable.
+        """
+        new_key = n0s1_pro.take_pending_rekey(report_uuid)
+        if not isinstance(local_report, dict):
+            return local_report  # no local copy loaded: nothing was encrypted locally
+        base = copy.deepcopy(local_report)
+        new_version = n0s1_pro.rekey(report_uuid, new_key) if new_key else None
+        del new_key
+        if base.get("report_key_version") is not None and new_version is None:
+            base.pop("report_key_version", None)
+        updated_findings = (updated_report or {}).get("findings", {})
+        for finding_id, finding in (base.get("findings") or {}).items():
+            if not isinstance(finding, dict):
+                continue
+            new_ct = (updated_findings.get(finding_id) or {}).get("sensitive_secret")
+            if new_ct and new_version is not None:
+                finding["sensitive_secret"] = new_ct
+            else:
+                finding.pop("sensitive_secret", None)
+        if new_version is not None:
+            base["report_key_version"] = new_version
+        elif any(f.get("sensitive_secret") for f in updated_findings.values() if isinstance(f, dict)):
+            self.log_message(
+                f"Could not store a new report key for [{report_uuid}]; findings not validated yet "
+                f"will need a new scan."
+            )
+        return base
+
+    def _record_tasks(self, n0s1_tasks):
+        """Remember the backend's ai_validation state and poll hint from n0s1_tasks."""
+        self.last_ai_task_state = None
+        self.last_next_poll_after = None
+        if not isinstance(n0s1_tasks, dict):
+            return
+        task = (n0s1_tasks.get("tasks") or {}).get("ai_validation")
+        if isinstance(task, dict):
+            self.last_ai_task_state = task.get("state")
+        hint = n0s1_tasks.get("next_poll_after")
+        if isinstance(hint, (int, float)) and hint >= 0:
+            self.last_next_poll_after = hint
+
+    def _save_report(self, report_file_path, local_report, remote_report, n0s1_tasks=None,
+                     drop_local_secrets=False):
+        """Write the merged report to report_file_path (atomically). No-op without a path."""
+        if not report_file_path or (not remote_report and n0s1_tasks is None):
+            return
+        if local_report is None and os.path.exists(report_file_path):
+            try:
+                with open(report_file_path) as f:
+                    local_report = json.load(f)
+            except Exception as e:
+                self.log_message(f"Could not read local report [{report_file_path}], not overwriting it: {e}")
+                return
+        if drop_local_secrets and isinstance(local_report, dict):
+            local_report = spark1._without_secrets(local_report)
+            local_report.pop("report_key_version", None)
+        merged = _merge_server_fields(local_report, remote_report or {}, n0s1_tasks)
+        # Split custody: drop local ciphertext that no later step needs any more (verdict not
+        # live, analysis done, revocation done / not available). The backend clears the key too.
+        for finding in (merged.get("findings") or {}).values() if isinstance(merged.get("findings"), dict) else []:
+            if isinstance(finding, dict) and finding.get("sensitive_secret") \
+                    and (finding.get("ai_report") or {}).get("verdict") and not spark1._secret_still_needed(finding):
+                finding.pop("sensitive_secret", None)
+        tmp_path = f"{report_file_path}.tmp"
+        try:
+            with open(tmp_path, "w") as f:
+                json.dump(merged, f, indent=2)
+            os.replace(tmp_path, report_file_path)
+            if self.debug:
+                self.log_message(f"Updated report saved to [{report_file_path}].")
+        except Exception as e:
+            self.log_message(f"Could not save report: {e}")
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
     def analyze_blocking(self, wait_minutes: int, poll_interval: int = 30) -> str:
         """Poll analyze() until a terminal state or timeout.
@@ -747,12 +1045,21 @@ class SecretScanner():
         Returns the same status strings as analyze(), plus "timeout" when
         wait_minutes elapses without reaching a terminal state.
         """
-        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "submitted"}
+        _PENDING = {"pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch", "submitted"}
         wait_seconds = wait_minutes * 60
         deadline = time.monotonic() + wait_seconds
         while True:
             status = self.analyze()
-            if status not in _PENDING:
+            if status in ("error", "revocation_pending"):
+                return status   # revocation_pending: waiting for the user, not the backend
+            state = self.last_ai_task_state
+            if state is not None:
+                # Backend publishes n0s1_tasks: it decides whether there's more to do
+                # (also covers states this CLI doesn't know).
+                keep_polling = state in _ACTIVE_TASK_STATES
+            else:
+                keep_polling = status in _PENDING  # older backend
+            if not keep_polling:
                 return status
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -760,7 +1067,9 @@ class SecretScanner():
                     f"Timed out waiting for AI analysis after {wait_minutes}m (last status: {status})."
                 )
                 return "timeout"
-            sleep_for = min(poll_interval, remaining)
+            hint = self.last_next_poll_after
+            wait = poll_interval if hint is None else max(int(hint), _MIN_POLL_SECONDS)
+            sleep_for = min(wait, remaining)
             self.log_message(
                 f"Status [{status}] — retrying in {int(sleep_for)}s "
                 f"({int(remaining / 60)}m remaining)."
@@ -770,22 +1079,23 @@ class SecretScanner():
     def scan_text_and_report_leaks(self, data, name, regex_config, scan_arguments, ticket):
         if data:
             self.raw_chars_scanned += len(data)
-        secret_found, scan_text_result = scan_text(regex_config, data)
+        scan_text_results = scan_text_all(regex_config, data)
+        if not scan_text_results:
+            return
 
-        if secret_found:
-            is_file_scan = (ticket.get("ticket", {}).get("file", {}).get("name", "").lower() == "file".lower())
-            if is_file_scan:
-                file_with_leak = ticket.get("url", "")
-                global_allowlist_paths = regex_config.get("allowlist", {}).get("paths", [])
-                if _text_matches_any_regex(file_with_leak, global_allowlist_paths):
-                    secret_found = False
+        is_file_scan = (ticket.get("ticket", {}).get("file", {}).get("name", "").lower() == "file".lower())
+        if is_file_scan:
+            file_with_leak = ticket.get("url", "")
+            global_allowlist_paths = regex_config.get("allowlist", {}).get("paths", [])
+            if _text_matches_any_regex(file_with_leak, global_allowlist_paths):
+                return
 
-        scan_text_result["ticket_data"] = ticket
-        scan_text_result["ticket_data"]["field"] = name
-        scan_text_result["ticket_data"]["platform"] = self.controller.get_name()
-        scan_text_result["scan_arguments"] = scan_arguments
-        if secret_found:
-            self.report_leaked_secret(scan_text_result)
+        ticket["field"] = name
+        ticket["platform"] = self.controller.get_name()
+        for scan_text_result in scan_text_results:
+            scan_text_result["ticket_data"] = ticket
+            scan_text_result["scan_arguments"] = scan_arguments
+        self.report_leaked_secrets(scan_text_results)
 
 
 def log_message(message, level=logging.INFO):
@@ -808,22 +1118,6 @@ def log_message(message, level=logging.INFO):
             if f.tell() == 0:
                 f.write("Debug logging message for n0s1\n")
             f.write(f"{message}\n")
-
-
-def _sanitize_text(text, begin, end, mock_text=None):
-    chunk = 20
-    if mock_text:
-        chunk *= 100
-    text_len = len(text)
-    s_begin = max(begin - chunk, 0)
-    s_end = min(end + chunk, text_len)
-    snippet_text = text[s_begin:s_end]
-    if mock_text:
-        sanitized_text = f"{text[s_begin:begin]}{mock_text}{text[end:s_end]}"
-    else:
-        sanitized_text = f"{text[s_begin:begin]}<REDACTED>{text[end:s_end]}"
-
-    return sanitized_text, snippet_text
 
 
 def _sha1_hash(to_hash):
@@ -867,55 +1161,162 @@ def _safe_re_search(regex_str, text):
     return m
 
 
-def match_regex(regex_config, text):
-    global_allowlist = regex_config.get("allowlist", {})
-    global_allowlist_regexes = global_allowlist.get("regexes", [])
-    global_stopwords = global_allowlist.get("stopwords", [])
-
-    for c in regex_config["rules"]:
-        regex_str = _normalize_regex(c["regex"])
-        mock_secret = c.get("example", "<REDACTED>")
-        if m := _safe_re_search(regex_str, text):
-            per_rule_regexes = [r for al in c.get("allowlists", []) for r in al.get("regexes", [])]
-            pattern_allowed = (
-                _text_matches_any_regex(text, per_rule_regexes) or
-                _text_matches_any_regex(text, global_allowlist_regexes)
-            )
-            if pattern_allowed:
-                continue
-            begin = m.regs[0][0]
-            end = m.regs[0][1]
-            matched_text = text[begin:end]
-            for stopword in global_stopwords:
-                if stopword.lower() in matched_text.lower():
-                    pattern_allowed = True
-                    break
-            if pattern_allowed:
-                continue
-            mocked_text = text.replace(matched_text, mock_secret)
-            if len(mocked_text) > 10000 or mocked_text.lower().find(matched_text.lower()) >= 0:
-                mocked_text, snippet_text = _sanitize_text(text, begin, end, mock_secret)
-            sanitized_text, snippet_text = _sanitize_text(text, begin, end)
-            tmp = text[:begin]
-            lines = tmp.split("\n")
-            line_number = len(lines)
-            return c, matched_text, sanitized_text, mocked_text, snippet_text, line_number
-    return None, None, None, None, None, None
-
-
-def scan_text(regex_config, text):
-    global DEBUG
-    match = False
-    scan_text_result = {}
+def _safe_re_finditer(regex_str, text):
     try:
-        matched_regex_config, secret, sanitized_secret, mocked_secret, snippet_text, line_number = match_regex(regex_config, str(text))
-        scan_text_result = {"matched_regex_config": matched_regex_config, "secret": secret, "sanitized_secret": sanitized_secret,
-                            "mocked_secret": mocked_secret, "snippet_text": snippet_text, "line_number": line_number}
-        if matched_regex_config:
-            match = True
+        return re.finditer(regex_str, text)
+    except Exception:
+        try:
+            return re.finditer(regex_str.replace("(?i)", ""), text, re.IGNORECASE)
+        except Exception as e:
+            if DEBUG:
+                log_message(str(e))
+    return iter(())
+
+
+def _token_span(match, rule):
+    """Span of the secret itself: the rule's secretGroup, else its first non-empty group, else the
+    whole match. Rules like generic-api-key also match the surrounding `key = "..."` text, so the
+    whole match would overstate how much of the token they capture."""
+    group = rule.get("secretGroup")
+    if isinstance(group, int) and 0 < group <= len(match.groups()) and match.group(group):
+        return match.span(group)
+    for i, g in enumerate(match.groups(), start=1):
+        if g:
+            return match.span(i)
+    return match.span()
+
+
+def _spans_overlap(a, b):
+    return a[0] < b[1] and b[0] < a[1]
+
+
+def _overlaps(candidate, selected):
+    """A match overlaps a selected secret when either one's whole match touches the other's token."""
+    return (_spans_overlap(candidate["span"], selected["token"]) or
+            _spans_overlap(selected["span"], candidate["token"]))
+
+
+def _beats(candidate, selected):
+    """candidate captures the selected token plus more, and its whole match is longer."""
+    (tb, te), (sb, se) = candidate["token"], selected["token"]
+    (cb, ce), (wb, we) = candidate["span"], selected["span"]
+    return tb <= sb and te >= se and (te - tb) > (se - sb) and (ce - cb) > (we - wb)
+
+
+def _find_secret_matches(regex_config, text):
+    """Every secret in text, as {"rule", "span", "token"} dicts ordered by position.
+
+    Rules run in file order and each one is matched across the whole text. Matches that overlap
+    collapse into a single secret: the earlier rule keeps it unless a later rule's match captures
+    the same token plus more and its whole match is longer (so gitlab-pat, glpat- plus 20 chars,
+    does not truncate a token gitlab-pat-routable-versioned captures in full, while generic-api-key
+    does not take over a token only because it also matches the `key: ` text around it).
+    """
+    global_allowlist = regex_config.get("allowlist", {})
+    if _text_matches_any_regex(text, global_allowlist.get("regexes", [])):
+        return []
+    global_stopwords = [s.lower() for s in global_allowlist.get("stopwords", [])]
+
+    selected = []
+    for c in regex_config["rules"]:
+        per_rule_regexes = [r for al in c.get("allowlists", []) for r in al.get("regexes", [])]
+        rule_allowed = None  # evaluated lazily: only rules that match pay for their allowlist
+        for m in _safe_re_finditer(_normalize_regex(c["regex"]), text):
+            if m.end() == m.start():
+                continue
+            if rule_allowed is None:
+                rule_allowed = _text_matches_any_regex(text, per_rule_regexes)
+            if rule_allowed:
+                break
+            matched_text = m.group(0).lower()
+            if any(stopword in matched_text for stopword in global_stopwords):
+                continue
+            candidate = {"rule": c, "span": m.span(), "token": _token_span(m, c)}
+            overlapping = [s for s in selected if _overlaps(candidate, s)]
+            if overlapping and not all(_beats(candidate, s) for s in overlapping):
+                continue
+            selected = [s for s in selected if s not in overlapping] + [candidate]
+    return sorted(selected, key=lambda s: s["span"])
+
+
+def _replace_spans(text, matches, replacement_for):
+    """Replace each match's span in text; return the new text and each match's new span."""
+    parts, new_spans, pos, out_len = [], [], 0, 0
+    for match in matches:
+        begin, end = match["span"]
+        begin, end = max(begin, pos), max(end, pos)  # whole matches of separate secrets may touch
+        parts.append(text[pos:begin])
+        out_len += begin - pos
+        replacement = replacement_for(match)
+        parts.append(replacement)
+        new_spans.append((out_len, out_len + len(replacement)))
+        out_len += len(replacement)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts), new_spans
+
+
+def match_all_regex(regex_config, text):
+    """Every leaked secret in text, ordered by position, one dict per distinct secret value.
+
+    The masked (mocked_secret) and redacted (sanitized_secret) texts of each finding hide every
+    secret found in the text, not only the finding's own, so no other secret leaks through them.
+    """
+    matches = _find_secret_matches(regex_config, text)
+    if not matches:
+        return []
+
+    mocked_all, mocked_spans = _replace_spans(
+        text, matches, lambda m: m["rule"].get("example", "<REDACTED>"))
+    redacted_all, redacted_spans = _replace_spans(text, matches, lambda m: "<REDACTED>")
+
+    results, seen = [], set()
+    for match, mocked_span, redacted_span in zip(matches, mocked_spans, redacted_spans):
+        begin, end = match["span"]
+        secret = text[begin:end]
+        if secret in seen:
+            continue
+        seen.add(secret)
+        mocked_text = mocked_all
+        if len(mocked_text) > 10000 or secret.lower() in mocked_text.lower():
+            chunk = 2000
+            mocked_text = mocked_all[max(mocked_span[0] - chunk, 0):mocked_span[1] + chunk]
+        chunk = 20
+        sanitized_text = redacted_all[max(redacted_span[0] - chunk, 0):redacted_span[1] + chunk]
+        snippet_text = text[max(begin - chunk, 0):end + chunk]
+        line_number = len(text[:begin].split("\n"))
+        results.append({"matched_regex_config": match["rule"], "secret": secret,
+                        "sanitized_secret": sanitized_text, "mocked_secret": mocked_text,
+                        "snippet_text": snippet_text, "line_number": line_number})
+    return results
+
+
+def match_regex(regex_config, text):
+    """The first leaked secret in text (see match_all_regex), as a tuple:
+    (rule, secret, sanitized_text, mocked_text, snippet_text, line_number)."""
+    results = match_all_regex(regex_config, text)
+    if not results:
+        return None, None, None, None, None, None
+    r = results[0]
+    return (r["matched_regex_config"], r["secret"], r["sanitized_secret"], r["mocked_secret"],
+            r["snippet_text"], r["line_number"])
+
+
+def scan_text_all(regex_config, text):
+    """All leaked secrets in text as a list of scan_text_result dicts (empty when none)."""
+    try:
+        return match_all_regex(regex_config, str(text))
     except Exception as e:
         if DEBUG:
             log_message(str(e), level=logging.WARNING)
-    return match, scan_text_result
+    return []
+
+
+def scan_text(regex_config, text):
+    results = scan_text_all(regex_config, text)
+    if results:
+        return True, results[0]
+    return False, {"matched_regex_config": None, "secret": None, "sanitized_secret": None,
+                   "mocked_secret": None, "snippet_text": None, "line_number": None}
 
 

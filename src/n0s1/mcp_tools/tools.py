@@ -17,11 +17,13 @@ that get_scan_status and get_scan_findings can serve results after the
 synchronous scan completes.  Replace with a persistent store in Phase A4.
 """
 import json
+import os
 import threading
 import uuid
 from typing import Dict, List, Optional
 
 import n0s1.scanner as _scanner
+from n0s1.controllers import spark1
 
 from n0s1.mcp_tools.context import ToolContext
 from n0s1.mcp_tools.redaction import redact_match
@@ -678,16 +680,49 @@ def scan_gitlab(
 # ---------------------------------------------------------------------------
 
 
-def get_scan_status(report_uuid: str, *, ctx: ToolContext) -> Status:
+def _backend_scan_status(report_uuid: str, n0s1_token: Optional[str]) -> Optional[Status]:
+    """The scan as the n0s1 backend stores it, or None (no token, unknown UUID, HTTP error)."""
+    if not n0s1_token:
+        return None
+    try:
+        data = spark1.Spark1(token_auth=n0s1_token).get_scan_status(report_uuid)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("status") not in ("pending", "running", "complete", "failed"):
+        return None
+    ai_status = data.get("ai_analysis_status")
+    if ai_status == "failed" and data.get("ai_failure_reason") == "stale":
+        ai_status = "expired"          # as analyze_report and the HTTP MCP server report it
+    return Status(
+        report_uuid=report_uuid,
+        status=data["status"],
+        progress_pct=100.0 if data["status"] == "complete" else None,
+        ai_analysis_status=ai_status,
+    )
+
+
+def get_scan_status(report_uuid: str, *, n0s1_token: Optional[str] = None, ctx: ToolContext) -> Status:
     """Return the current status of an existing scan.
 
-    Returns status="pending" if the report_uuid is not yet known.
-    ai_analysis_status reflects the backend AI analysis state machine when
-    the scan was started with ai_analysis=True; None otherwise.
+    Scans started in this process come from the in-process store. Once a scan is
+    complete, or for a UUID this process doesn't know (a scan started elsewhere or
+    before a restart), the n0s1 backend is asked when an API key is available
+    (n0s1_token, else N0S1_TOKEN), so ai_analysis_status is current. The HTTP
+    transport (ctx.user_id set) reads its own database instead.
+
+    Returns status="pending" if the report_uuid is not known here or on the backend.
+    ai_analysis_status reflects the backend AI analysis state machine ("expired"
+    for an analysis the backend gave up on); None when the scan has no AI analysis.
     """
     with _store_lock:
         result = _scan_store.get(report_uuid)
         error = _error_store.get(report_uuid) if result and result.status == "failed" else None
+
+    stdio = ctx is not None and ctx.user_id is None
+    if stdio and (result is None or result.status == "complete"):
+        remote = _backend_scan_status(report_uuid, n0s1_token or os.getenv("N0S1_TOKEN"))
+        if remote is not None:
+            return remote
 
     if result is None:
         return Status(report_uuid=report_uuid, status="pending")
@@ -712,7 +747,7 @@ def analyze_report(
     """Submit or advance async AI analysis for a previously uploaded report.
 
     Call once after a scan to queue analysis, then call again periodically
-    until ai_analysis_status is "complete" or "failed".  Pass wait_minutes
+    until ai_analysis_status is "complete", "failed", "cancelled" or "expired".  Pass wait_minutes
     to block internally until a terminal state or the timeout elapses.
 
     Args:
@@ -721,18 +756,25 @@ def analyze_report(
         report_file:  Path to the local report JSON file.  Required when the backend
                       is in "waiting_client" state so real credentials can be injected
                       into the HTTP validator requests.
-        wait_minutes: If set, poll the backend every 30 s until a terminal state or
-                      this many minutes elapse.  Returns ai_analysis_status="timeout"
-                      if the deadline is reached without completion.
+        wait_minutes: If set, poll the backend (at the pace it suggests in
+                      n0s1_tasks.next_poll_after, else every 30 s) until a terminal
+                      state or this many minutes elapse.  Returns
+                      ai_analysis_status="timeout" if the deadline is reached.
 
     Returns:
         AnalysisStatus with ai_analysis_status set to one of:
           "pending"         — queued; backend generating request templates
           "waiting_client"  — templates ready; call again (with report_file) to execute
           "pending_verdict" — responses uploaded; backend computing verdicts
+          "pending_step4_batch" — backend computing verdicts (batch in flight)
           "complete"        — verdicts written; report_file updated if provided
           "failed"          — unrecoverable error
+          "cancelled"       — cancelled by the user (terminal)
+          "expired"         — not advanced in time; the backend gave up (terminal)
+          "revocation_pending" — a revocation is approved; nothing was sent. It runs only
+                              from `n0s1 analyze` (CLI), never through MCP
           "submitted"       — first-time submission (no prior record on backend)
+          "skipped"         — the scan has no AI analysis; nothing to advance
           "error"           — misconfiguration or HTTP failure
           "timeout"         — wait_minutes elapsed before analysis reached a terminal state
     """
@@ -740,6 +782,7 @@ def analyze_report(
         report_uuid=report_uuid,
         report_file=report_file,
         n0s1_token=n0s1_token,
+        run_revocations=False,   # revoking is a human action from the CLI or dashboard, never MCP
     )
     if wait_minutes is not None:
         ai_status = s.analyze_blocking(wait_minutes)
@@ -750,9 +793,20 @@ def analyze_report(
         "pending": "AI analysis queued — backend is generating request templates.",
         "waiting_client": "Backend ready — call analyze_report again with report_file to execute HTTP validators.",
         "pending_verdict": "HTTP responses uploaded — backend is computing verdicts.",
+        "pending_step4_batch": "Backend is computing verdicts.",
         "complete": "AI analysis complete.",
         "failed": "AI analysis failed on the backend.",
+        "cancelled": "AI analysis was cancelled. Verdicts computed before the cancel are kept; "
+                     "run a new scan with AI analysis to validate the rest.",
+        "revocation_pending": ("A credential revocation is approved for this scan. It runs when you run "
+                               "`n0s1 analyze` yourself, not through MCP. Nothing was sent."),
+        "expired": "AI analysis expired: it was not advanced in time. Run a new scan with AI analysis "
+                   "to validate the credentials.",
         "submitted": f"Report submitted for AI analysis. Report UUID: {report_uuid}",
+        "skipped": "Nothing to advance: this scan was uploaded without AI analysis, and AI analysis "
+                   "can't be added to an existing scan. To validate its credentials, run a new scan "
+                   "with AI analysis (ai_analysis=true on a remote scan_* tool, or "
+                   "`n0s1 local_scan --ai-analysis` for local files).",
         "error": "analyze() encountered an error — check logs for details.",
         "timeout": f"Timed out after {wait_minutes}m — analysis still in progress. Call again to retry." if wait_minutes is not None else "Timed out waiting for analysis — still in progress. Call again to retry.",
     }
