@@ -5,9 +5,9 @@ any instance of these models — redaction is enforced in tools.py before
 findings reach this layer.
 """
 from enum import Enum
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_serializer
 
 
 class Severity(str, Enum):
@@ -18,14 +18,34 @@ class Severity(str, Enum):
     critical = "critical"
 
 
+# Verdict fields: set once AI analysis has judged the finding, left out of the output before.
+_VERDICT_FIELDS = ("id", "leak_status", "leak_reason", "rule_result", "analysis")
+
+
 class Finding(BaseModel):
-    """A single redacted secret finding."""
+    """A single redacted secret finding, with the AI analysis verdict once there is one."""
 
     file: str
     line: Optional[int] = None
     type: str
     severity: Severity
     redacted_match: str
+    id: Optional[str] = None
+    # "live valid credential" | "credential not valid" | "unable to validate" | "error testing"
+    leak_status: Optional[str] = None
+    leak_reason: Optional[str] = None
+    # Rule path only: "valid" | "invalid" | "revoked" | "needs_validation" | "unknown"
+    rule_result: Optional[str] = None
+    # A live credential's identity / metadata / capabilities, when the rule analyzes it
+    analysis: Optional[Dict[str, Any]] = None
+
+    @model_serializer(mode="wrap")
+    def _drop_empty_verdict(self, handler):
+        data = handler(self)
+        for name in _VERDICT_FIELDS:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
 
 
 class Usage(BaseModel):
@@ -79,6 +99,9 @@ class AnalysisStatus(BaseModel):
     report_uuid: str
     ai_analysis_status: str
     message: str
+    # Once verdicts exist: findings per leak_status ("not validated" for findings without
+    # one). get_scan_findings returns each finding's verdict.
+    verdicts: Optional[Dict[str, int]] = None
 
 
 class FindingsPage(BaseModel):

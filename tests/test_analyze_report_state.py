@@ -91,6 +91,20 @@ class AnalyzeReportStateTest(unittest.TestCase):
             self.assertEqual(s.analyze(), "skipped")
         self.assertIn("uploaded without AI analysis", " ".join(str(c.args[0]) for c in log.call_args_list))
 
+    def test_backend_report_is_kept_for_mcp(self):
+        data = _status("complete", "done")
+        self.client.get_scan_status.return_value = data
+        s = self._scanner()
+        self.assertEqual(s.analyze(), "complete")
+        self.assertEqual(s.backend_report, data["report"])
+
+    def test_no_backend_report_without_a_key(self):
+        s = self._scanner()
+        s.n0s1_token = None
+        with patch.dict(os.environ, {"N0S1_TOKEN": ""}):
+            self.assertEqual(s.analyze(), "error")
+        self.assertIsNone(s.backend_report)
+
     def test_complete_merges_verdicts_without_copying_secrets(self):
         remote_findings = {"f1": {"id": "f1", "secret": "abc***",
                                   "sensitive_secret": "PLAINTEXT-MUST-NOT-LAND",

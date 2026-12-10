@@ -782,7 +782,7 @@ Claude will call `scan_jira` with `ai_analysis=true` and return a `report_uuid`.
 
 *"Advance AI analysis for report UUID `<uuid>`. The report file is at `./report.json`."*
 
-Claude will call `analyze_report` with the UUID and `report_file`, execute the HTTP validator requests, and re-upload the enriched report. Call again once more to retrieve the final verdicts.
+Claude will call `analyze_report` with the UUID and `report_file`, execute the HTTP validator requests, and re-upload the enriched report. Call again once more: when the analysis is complete, `analyze_report` returns the number of findings per verdict, and `get_scan_findings` returns each finding's verdict (`leak_status`, `leak_reason`).
 
 **Option B — analyze an existing report file:**
 

@@ -733,6 +733,22 @@ Scans started in the same process come from its in-memory store. For a completed
 }
 ```
 
+Once AI analysis has judged a finding, it also carries its verdict (these fields are left out
+before that):
+
+```python
+finding.id           # str — the finding's id in the report
+finding.leak_status  # "live valid credential" | "credential not valid" | "unable to validate" | "error testing"
+finding.leak_reason  # str — why
+finding.rule_result  # rule path only: "valid" | "invalid" | "revoked" | "needs_validation" | "unknown"
+finding.analysis     # live credential only: {"identity": {...}, "metadata": {...}, "capabilities": {...}}
+```
+
+`analyze_report` returns `verdicts`, the number of findings per `leak_status` ("not validated" for
+findings without one), once there are any. For a scan uploaded to the backend, or a UUID the process
+doesn't know, `get_scan_findings` reads the backend's copy when an API key is available (`n0s1_token`,
+else `N0S1_TOKEN`), so verdicts written after the scan are included.
+
 ### Python package (`n0s1.mcp_tools`)
 
 The `mcp_tools` package is transport-agnostic and can be embedded in any Python MCP transport without importing the stdio or HTTP layers:

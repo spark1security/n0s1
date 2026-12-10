@@ -113,6 +113,7 @@ def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[F
             except (ValueError, IndexError):
                 pass
 
+        verdict = (f.get("ai_report") or {}).get("verdict") or {}
         results.append(
             Finding(
                 file=url,
@@ -122,9 +123,54 @@ def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[F
                 # "high" until a severity taxonomy is added in a later phase.
                 severity=Severity.high,
                 redacted_match=redacted,
+                id=str(fid),
+                leak_status=verdict.get("leak_status"),
+                leak_reason=verdict.get("leak_reason"),
+                rule_result=verdict.get("rule_result"),
+                analysis=_verdict_analysis((f.get("ai_report") or {}).get("analysis")),
             )
         )
     return results
+
+
+def _verdict_analysis(analysis) -> Optional[dict]:
+    """ai_report.analysis of a live credential (identity / metadata / capabilities), as the
+    dashboard shows it. Never the requests that produced it."""
+    if not isinstance(analysis, dict):
+        return None
+    return {k: analysis.get(k) or {} for k in ("identity", "metadata", "capabilities")}
+
+
+def _verdict_counts(findings: List[Finding]) -> Optional[Dict[str, int]]:
+    """Findings per leak_status, or None while no finding has a verdict."""
+    if not any(f.leak_status for f in findings):
+        return None
+    counts: Dict[str, int] = {}
+    for f in findings:
+        key = f.leak_status or "not validated"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _remember_backend_findings(report_uuid: str, report: dict) -> List[Finding]:
+    """Put the verdicts from the backend's copy of a report into the scan store and return
+    the findings. Findings this process already holds keep their redaction (made from the
+    raw secret); only the verdict fields come from the backend."""
+    fresh = _build_findings(report, None)
+    with _store_lock:
+        stored = _scan_store.get(report_uuid)
+        if stored is not None and stored.findings:
+            by_id = {f.id: f for f in fresh}
+            merged = []
+            for f in stored.findings:
+                src = by_id.get(f.id)
+                merged.append(f if src is None else f.model_copy(update={
+                    name: getattr(src, name) for name in
+                    ("leak_status", "leak_reason", "rule_result", "analysis")}))
+            fresh = merged
+        if stored is not None:
+            _scan_store[report_uuid] = stored.model_copy(update={"findings": fresh})
+    return fresh
 
 
 def _build_summary(findings: List[Finding]) -> ScanSummary:
@@ -855,6 +901,14 @@ def analyze_report(
     }
     message = _STATUS_MESSAGES.get(ai_status, f"Unknown status: {ai_status}")
 
+    verdicts = None
+    report = getattr(s, "backend_report", None)
+    if isinstance(report, dict) and report.get("findings"):
+        verdicts = _verdict_counts(_remember_backend_findings(report_uuid, report))
+    if verdicts:
+        listed = ", ".join(f"{n} {status}" for status, n in sorted(verdicts.items()))
+        message += f" Verdicts: {listed}. get_scan_findings returns each finding's verdict."
+
     with _store_lock:
         stored = _scan_store.get(report_uuid)
         if stored is not None:
@@ -866,7 +920,20 @@ def analyze_report(
         report_uuid=report_uuid,
         ai_analysis_status=ai_status,
         message=message,
+        verdicts=verdicts,
     )
+
+
+def _backend_report(report_uuid: str, n0s1_token: Optional[str]) -> Optional[dict]:
+    """The report as the n0s1 backend stores it (verdicts included), or None."""
+    if not n0s1_token:
+        return None
+    try:
+        data = spark1.Spark1(token_auth=n0s1_token).get_scan_status(report_uuid)
+    except Exception:
+        return None
+    report = data.get("report") if isinstance(data, dict) else None
+    return report if isinstance(report, dict) else None
 
 
 def get_scan_findings(
@@ -874,9 +941,15 @@ def get_scan_findings(
     page: Optional[str] = None,
     severity: Optional[Severity] = None,
     *,
+    n0s1_token: Optional[str] = None,
     ctx: ToolContext,
 ) -> FindingsPage:
-    """Return a page of findings for an existing scan.
+    """Return a page of findings for an existing scan, each with its AI analysis verdict
+    (leak_status, leak_reason, rule_result, analysis) once it has one.
+
+    For a scan uploaded to the n0s1 backend, or one this process doesn't know (started
+    elsewhere or before a restart), the backend's copy is read when an API key is available
+    (n0s1_token, else N0S1_TOKEN): verdicts are written there after the scan.
 
     Args:
         report_uuid: UUID returned by the originating scan_* call.
@@ -885,15 +958,22 @@ def get_scan_findings(
         severity:    Optional filter — only return findings at this severity.
 
     Raises:
-        KeyError: if report_uuid is not found in the scan store.
+        KeyError: if report_uuid is not found in the scan store or on the backend.
     """
     with _store_lock:
         result = _scan_store.get(report_uuid)
 
-    if result is None:
-        raise KeyError(f"No scan found with report_uuid={report_uuid!r}")
+    all_findings: Optional[List[Finding]] = None
+    stdio = ctx is not None and ctx.user_id is None
+    if stdio and (result is None or result.uploaded):
+        report = _backend_report(report_uuid, n0s1_token or os.getenv("N0S1_TOKEN"))
+        if report is not None:
+            all_findings = _remember_backend_findings(report_uuid, report)
 
-    all_findings: List[Finding] = result.findings or []
+    if all_findings is None:
+        if result is None:
+            raise KeyError(f"No scan found with report_uuid={report_uuid!r}")
+        all_findings = result.findings or []
     if severity is not None:
         all_findings = [f for f in all_findings if f.severity == severity]
 
