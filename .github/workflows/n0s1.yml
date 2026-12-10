@@ -10,7 +10,7 @@ jobs:
     permissions: write-all
     runs-on: [ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4  # lets upload-sarif tie results to the commit
+      - uses: actions/checkout@v7  # lets upload-sarif tie results to the commit
       - uses: spark1security/n0s1-action@main
         env:
           JIRA_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
