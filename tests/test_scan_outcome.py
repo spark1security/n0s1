@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from n0s1 import scanner  # noqa: E402
 from n0s1.controllers import local_filesystem_controller as lfc  # noqa: E402
 
-SECRET = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"   # GitHub PAT shape, not a real token
+SAMPLE_MATCH = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"   # GitHub PAT shape, not a real token
 
 
 def _tree(root: Path, files: dict):
@@ -36,7 +36,7 @@ class NoKeyNoCallTest(unittest.TestCase):
     def test_without_a_key_nothing_contacts_n0s1(self):
         with TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=False):
             os.environ.pop("N0S1_TOKEN", None)
-            _tree(Path(d), {"a.txt": f"token = {SECRET}\n"})
+            _tree(Path(d), {"a.txt": f"token = {SAMPLE_MATCH}\n"})
             with patch.object(scanner.spark1, "Spark1", side_effect=AssertionError("contacted n0s1")):
                 s = _local(d)
                 report = s.scan()
@@ -48,7 +48,7 @@ class NoKeyNoCallTest(unittest.TestCase):
         client.is_connected.return_value = False
         client.base_url = "https://n0s1.example"
         with TemporaryDirectory() as d:
-            _tree(Path(d), {"a.txt": f"token = {SECRET}\n"})
+            _tree(Path(d), {"a.txt": f"token = {SAMPLE_MATCH}\n"})
             with patch.object(scanner.spark1, "Spark1", return_value=client):
                 s = _local(d, n0s1_token="bad")
                 report = s.scan()
@@ -63,7 +63,7 @@ class NoKeyNoCallTest(unittest.TestCase):
         client.upload_report.return_value = None          # e.g. the request raised
         client.last_upload_ok = False
         with TemporaryDirectory() as d:
-            _tree(Path(d), {"a.txt": f"token = {SECRET}\n"})
+            _tree(Path(d), {"a.txt": f"token = {SAMPLE_MATCH}\n"})
             with patch.object(scanner.spark1, "Spark1", return_value=client):
                 s = _local(d, n0s1_token="good")
                 report = s.scan()
@@ -77,7 +77,7 @@ class NoKeyNoCallTest(unittest.TestCase):
         client.upload_report.side_effect = lambda r, **kw: {**r, "uuid": "backend-uuid"}
         client.last_upload_ok = True
         with TemporaryDirectory() as d:
-            _tree(Path(d), {"a.txt": f"token = {SECRET}\n"})
+            _tree(Path(d), {"a.txt": f"token = {SAMPLE_MATCH}\n"})
             with patch.object(scanner.spark1, "Spark1", return_value=client):
                 s = _local(d, n0s1_token="good")
                 report = s.scan()
@@ -91,11 +91,11 @@ class LocalScanLimitsTest(unittest.TestCase):
     def test_default_excludes(self):
         with TemporaryDirectory() as d:
             _tree(Path(d), {
-                "app.py": f"k = '{SECRET}'\n",
-                "node_modules/pkg/index.js": f"k = '{SECRET}'\n",
-                "dist/bundle.js": f"k = '{SECRET}'\n",
-                ".git/objects/ab/cdef": f"k = '{SECRET}'\n",
-                ".git/config": f"url = https://x:{SECRET}@github.com/o/r\n",
+                "app.py": f"k = '{SAMPLE_MATCH}'\n",
+                "node_modules/pkg/index.js": f"k = '{SAMPLE_MATCH}'\n",
+                "dist/bundle.js": f"k = '{SAMPLE_MATCH}'\n",
+                ".git/objects/ab/cdef": f"k = '{SAMPLE_MATCH}'\n",
+                ".git/config": f"url = https://x:{SAMPLE_MATCH}@github.com/o/r\n",
             })
             report = _local(d).scan()
             self.assertEqual(_scanned_files(report), ["app.py", "config"])
@@ -107,7 +107,7 @@ class LocalScanLimitsTest(unittest.TestCase):
 
     def test_max_items_caps_the_scan(self):
         with TemporaryDirectory() as d:
-            _tree(Path(d), {f"f{i}.txt": f"k = '{SECRET}'\n" for i in range(5)})
+            _tree(Path(d), {f"f{i}.txt": f"k = '{SAMPLE_MATCH}'\n" for i in range(5)})
             report = _local(d, max_items=2).scan()
         self.assertEqual(len(report["findings"]), 2)
 
