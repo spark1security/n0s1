@@ -133,6 +133,22 @@ def _revocation_approved(report: dict) -> bool:
     return False
 
 
+def _revocation_sent_by_backend(report: dict) -> bool:
+    """True if no approved revocation is waiting for this client: each one still "approved" is
+    sent by the n0s1 backend itself (sent_by="backend": a dashboard approval on a scan whose
+    secrets it holds), and "executing" ones are already being sent."""
+    findings = (report or {}).get("findings") or {}
+    for finding in (findings.values() if isinstance(findings, dict) else findings):
+        rev = ((finding or {}).get("ai_report") or {}).get("revocation") or {}
+        if rev.get("state") == "approved" and rev.get("sent_by") != "backend":
+            return False
+    return True
+
+
+class ScanCancelled(Exception):
+    """Raised by scan() when its stop_event is set (e.g. the MCP client cancelled the call)."""
+
+
 class SecretScanner():
     def __init__(self, target=None, regex_file=regex_file_default_value, config_file=config_file_default_value,
                  report_file=report_file_default_value, report_format=report_format_default_value,
@@ -148,7 +164,8 @@ class SecretScanner():
                  report_uuid=report_uuid_default_value, n0s1_token=n0s1_token_default_value,
                  wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
                  revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
-                 cancel=cancel_default_value, run_revocations=run_revocations_default_value):
+                 cancel=cancel_default_value, run_revocations=run_revocations_default_value,
+                 max_items=None, exclude=None, default_excludes=True):
         global n0s1_version
         self.logging_function = log_message
 
@@ -186,7 +203,16 @@ class SecretScanner():
         self.confirm_revoke = False
         self.cancel = False
         self.run_revocations = True
+        self.max_items = None
+        self.exclude = []
+        self.default_excludes = True
+        # A threading.Event a caller (the MCP server) sets to stop a running scan.
+        self.stop_event = None
         self.allow_secret_upload = False
+        # Outcome of the last scan(), for callers such as the MCP server:
+        self.mode = "community"           # "professional" when an n0s1 API key was accepted
+        self.uploaded = False             # the backend stored the report
+        self.connection_warning = None    # an API key was set but rejected / unreachable
         self.last_ai_task_state = None
         self.last_next_poll_after = None
 
@@ -207,7 +233,8 @@ class SecretScanner():
                        "regex_config": {}, "findings": {}}
 
         self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
-                 run_revocations=run_revocations)
+                 run_revocations=run_revocations, max_items=max_items, exclude=exclude,
+                 default_excludes=default_excludes)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
@@ -215,7 +242,7 @@ class SecretScanner():
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
             n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
-            cancel=None, run_revocations=None):
+            cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -293,6 +320,14 @@ class SecretScanner():
         if cancel is not None:
             # analyze() cancels the report's AI analysis instead of advancing it.
             self.cancel = bool(cancel)
+        if max_items is not None:
+            # Stop after this many items (tickets, pages, messages, files) on any platform.
+            # Unlike limit (the page size of each platform request), this caps the scan itself.
+            self.max_items = int(max_items) if int(max_items) > 0 else None
+        if exclude is not None:
+            self.exclude = list(exclude)          # local_scan: extra folder/file names to skip
+        if default_excludes is not None:
+            self.default_excludes = bool(default_excludes)
         if run_revocations is not None:
             # False (MCP): analyze() never sends an approved revocation, so it doesn't run
             # the client step while one is approved; the user runs `n0s1 analyze` instead.
@@ -335,6 +370,8 @@ class SecretScanner():
         EMAIL = None
         if self.target.lower() == "local_scan" or self.target.lower() == "local":
             controller_config["scan_path"] = self.scan_path
+            controller_config["exclude"] = list(self.exclude or [])
+            controller_config["default_excludes"] = self.default_excludes
 
         elif self.target.lower() == "linear_scan" or self.target.lower() == "linear":
             TOKEN = os.getenv("LINEAR_TOKEN")
@@ -669,16 +706,29 @@ class SecretScanner():
 
         mode = "community"
         n0s1_pro = None
+        self.uploaded = False
+        self.connection_warning = None
         if self.private:
             message = f"Private flag enabled. Authentication to n0s1 service skipped!"
             self.log_message(message)
         else:
             N0S1_TOKEN = self.n0s1_token or os.getenv("N0S1_TOKEN")
-            n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
-            if n0s1_pro.is_connected(self.scan_arguments):
-                mode = "professional"
+            if not N0S1_TOKEN:
+                # No key: nothing to authenticate, so nothing is sent to n0s1 at all.
+                self.log_message("No n0s1 API key (N0S1_TOKEN) set: nothing is sent to n0s1.")
             else:
-                n0s1_pro = None
+                n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
+                if n0s1_pro.is_connected(self.scan_arguments):
+                    mode = "professional"
+                else:
+                    self.connection_warning = (
+                        f"An n0s1 API key is set, but {n0s1_pro.base_url} rejected it or could not be "
+                        f"reached. The scan runs in community mode and its report is not uploaded. Check "
+                        f"the key with: curl -H \"Authorization: Bearer $N0S1_TOKEN\" "
+                        f"{n0s1_pro.base_url}/api/v1/whoami")
+                    self.log_message(self.connection_warning, logging.WARNING)
+                    n0s1_pro = None
+        self.mode = mode
         message = f"Starting scan in {mode} mode..."
         self.log_message(message)
 
@@ -693,7 +743,14 @@ class SecretScanner():
         post_comment = self.scan_arguments.get("post_comment", False)
         limit = self.scan_arguments.get("limit", None)
 
+        scanned_items = 0
         for ticket in self.controller.get_data(scan_comment, limit):
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise ScanCancelled(f"Scan stopped after {scanned_items} item(s).")
+            if self.max_items and scanned_items >= self.max_items:
+                self.log_message(f"Reached --max-items [{self.max_items}]: stopping the scan here.")
+                break
+            scanned_items += 1
             issue_id = ticket.get("issue_id")
             url = ticket.get("url")
             if self.debug:
@@ -725,13 +782,19 @@ class SecretScanner():
                             self.scan_text_and_report_leaks(item_data, name, self.regex_config, self.scan_arguments, ticket)
         self.report_json["raw_chars_scanned"] = self.raw_chars_scanned
         if n0s1_pro:
-            self.report_json = n0s1_pro.upload_report(
+            uploaded_report = n0s1_pro.upload_report(
                 self.report_json,
                 ai_analysis=self.ai_analysis,
                 sensitive_json=self.report_sensitive_json,
                 allow_secret_upload=self.allow_secret_upload,
             )
-            if self.ai_analysis:
+            if uploaded_report is not None:   # None: the upload failed; keep the local report
+                self.report_json = uploaded_report
+            self.uploaded = bool(n0s1_pro.last_upload_ok)
+            if not self.uploaded:
+                self.log_message(f"The report was not uploaded to {n0s1_pro.base_url}; the local report "
+                                 f"has the findings.", logging.WARNING)
+            elif self.ai_analysis:
                 self.report_uuid = self.report_json.get("uuid", "")
                 if self.wait:
                     self.analyze_blocking(self.wait)
@@ -835,6 +898,12 @@ class SecretScanner():
 
                 if not self.run_revocations and _revocation_approved(remote_report):
                     # The client step would also send the approved revocation.
+                    if _revocation_sent_by_backend(remote_report):
+                        self.log_message(
+                            f"A credential revocation is approved for report [{report_uuid}]. n0s1 sends it "
+                            f"from its backend (or is already sending it); check the dashboard for the result. "
+                            f"Nothing was sent from here.")
+                        return "revocation_pending"
                     self.log_message(
                         f"A credential revocation is approved for report [{report_uuid}]. It runs when you run "
                         f"`n0s1 analyze --report-uuid {report_uuid}` yourself, not through MCP. "

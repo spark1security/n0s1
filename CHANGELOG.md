@@ -2,6 +2,29 @@
 
 All notable changes to n0s1 will be documented here.
 
+## [v1.2.9]
+
+### Changed
+- Without an n0s1 API key (`N0S1_TOKEN` / `--n0s1-token`), a scan no longer contacts the n0s1
+  backend at all (it used to call `/api/v1/auth` and fall back to community mode).
+- An API key that is rejected or unreachable now logs a warning (with a `whoami` check command)
+  instead of silently switching to community mode.
+- `local_scan` skips dependency, build and cache folders by default (`node_modules`, `dist`,
+  `__pycache__`, `.venv`, `venv`, `.git/objects`, ...). `--exclude NAME` adds names;
+  `--no-default-excludes` scans everything. `.git/config` is still scanned.
+- When a revocation is approved from the dashboard and the backend sends it (`sent_by: backend`),
+  `analyze` called from MCP says so instead of asking the user to run `n0s1 analyze`.
+
+### Added
+- `--max-items N` (and `max_items` in the MCP scan tools): stop after N items on any platform.
+  `--limit` stays the page size of each platform request.
+- `SecretScanner.mode`, `.uploaded` and `.connection_warning` describe the last scan's outcome;
+  `SecretScanner.stop_event` (a `threading.Event`) stops a running scan (`ScanCancelled`).
+
+### Fixed
+- A failed report upload no longer replaces the scan report with `None`: the findings are kept
+  locally and a warning says the report wasn't uploaded.
+
 ## [v1.2.0]
 
 ### Added

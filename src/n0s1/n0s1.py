@@ -142,6 +142,14 @@ def init_argparse() -> argparse.ArgumentParser:
         help="The limit of the number of pages to return per HTTP request"
     )
     parent_parser.add_argument(
+        "--max-items",
+        dest="max_items",
+        type=int,
+        default=None,
+        help="Stop after scanning this many items (tickets, pages, messages or files). Useful for a "
+             "quick first pass over a large space."
+    )
+    parent_parser.add_argument(
         "--insecure",
         dest="insecure",
         action="store_true",
@@ -232,6 +240,20 @@ def init_argparse() -> argparse.ArgumentParser:
         nargs="?",
         type=str,
         help="Path to the local file or folder to be scanned"
+    )
+    local_scan_parser.add_argument(
+        "--exclude",
+        dest="exclude",
+        action="append",
+        default=[],
+        help="File or folder name to skip (repeatable). Added to the default excludes: "
+             "node_modules, dist, __pycache__, .venv, venv, .git/objects and other caches."
+    )
+    local_scan_parser.add_argument(
+        "--no-default-excludes",
+        dest="no_default_excludes",
+        action="store_true",
+        help="Also scan the folders skipped by default (node_modules, dist, .git/objects, ...)"
     )
 
     slack_scan_parser = subparsers.add_parser(
@@ -527,8 +549,10 @@ def main():
             sys.exit(0)
         return
 
+    secret_scanner.set(max_items=getattr(args, "max_items", None))
     if command == "local_scan":
-        secret_scanner.set(scan_path=args.path)
+        secret_scanner.set(scan_path=args.path, exclude=args.exclude,
+                           default_excludes=not args.no_default_excludes)
     else:
         secret_scanner.set(api_key=args.api_key)
 

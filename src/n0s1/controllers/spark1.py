@@ -453,6 +453,7 @@ class Spark1(http_client.HttpClient):
         else:
             headers["Authorization"] = authorization
         super().__init__(uri=self.base_url, logging=logging, headers=headers)
+        self.last_upload_ok = False   # set by upload_report: the backend stored the report
 
     def is_connected(self, config=None):
         if config is None:
@@ -561,6 +562,7 @@ class Spark1(http_client.HttpClient):
         not plaintext.  The raw key is discarded from memory immediately after
         the upload attempt.
         """
+        self.last_upload_ok = False
         if report is None:
             return None
         upload_report_url = self.base_url + "/api/v1/scans"
@@ -573,6 +575,7 @@ class Spark1(http_client.HttpClient):
                 report_uuid = r.json().get("report_uuid", None)
                 if report_uuid:
                     report["uuid"] = report_uuid
+                    self.last_upload_ok = True
                     if ai_analysis and _has_sensitive_secrets(sensitive_json):
                         encrypted_report, raw_key = encrypt_sensitive_report(sensitive_json)
                         updated_report = _overwrite_findings(encrypted_report, report)
@@ -596,7 +599,8 @@ class Spark1(http_client.HttpClient):
                         finally:
                             del raw_key
             else:
-                logging.warning(f"Unable to upload report to {self.base_url}! HTTP response status: [{r.status_code}].")
+                status = r.status_code if r is not None else "no response"
+                logging.warning(f"Unable to upload report to {self.base_url}! HTTP response status: [{status}].")
             return report
         except Exception as ex:
             logging.info(str(ex))
