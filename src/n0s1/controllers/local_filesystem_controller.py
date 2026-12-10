@@ -52,10 +52,33 @@ def iter_files_from_fs_map(fs_map: Dict[str, Any], log_message=None) -> Iterator
         yield from iter_files_from_fs_map(subdir, log_message)
 
 
-def build_fs_map(path: Union[str, Path], levels: int = -1) -> Dict[str, Any]:
+# Folders skipped by default: dependencies, build output and caches. They are large, rarely
+# hold the user's own secrets, and made scans of a project folder take very long.
+# .git/objects (compressed, binary) is skipped, but the rest of .git is scanned: .git/config
+# can hold a token in a remote URL.
+DEFAULT_EXCLUDES = frozenset({
+    "node_modules", "dist", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", ".next", ".gradle", ".terraform",
+})
+
+
+def _excluded(item: Path, exclude) -> bool:
+    if item.name in exclude:
+        return True
+    return ".git/objects" in exclude and item.name == "objects" and item.parent.name == ".git"
+
+
+def excludes_for(extra=None, defaults: bool = True) -> frozenset:
+    names = set(DEFAULT_EXCLUDES | {".git/objects"}) if defaults else set()
+    names.update(e.strip().strip("/") for e in (extra or []) if e and e.strip())
+    return frozenset(names)
+
+
+def build_fs_map(path: Union[str, Path], levels: int = -1, exclude=frozenset()) -> Dict[str, Any]:
     """
     levels = -1 → no depth limit
     levels = 0 → only the current directory (no recursion)
+    exclude: file/folder names to skip (see excludes_for); never applied to the root path
     Output is pure JSON-compatible (dict, list, str)
     """
     path = Path(path)
@@ -84,6 +107,8 @@ def build_fs_map(path: Union[str, Path], levels: int = -1) -> Dict[str, Any]:
     next_level = levels - 1 if levels > 0 else -1
 
     for item in path.iterdir():
+        if _excluded(item, exclude):
+            continue
         if item.is_file():
             result["files"].append({
                 "name": item.name,
@@ -91,7 +116,7 @@ def build_fs_map(path: Union[str, Path], levels: int = -1) -> Dict[str, Any]:
             })
         elif item.is_dir():
             result["subdirectories"].append(
-                build_fs_map(item, next_level)
+                build_fs_map(item, next_level, exclude)
             )
 
     return result
@@ -100,11 +125,13 @@ def build_fs_map(path: Union[str, Path], levels: int = -1) -> Dict[str, Any]:
 class LocalController(hollow_controller.HollowController):
     def __init__(self):
         super().__init__()
+        self._exclude = excludes_for()
 
     def set_config(self, config=None):
         super().set_config(config)
         self._path = config.get("scan_path", "")
-        self._path = os.path.expanduser(self._path)
+        self._path = os.path.expanduser(self._path or "")
+        self._exclude = excludes_for(config.get("exclude"), config.get("default_excludes", True))
         return self.is_connected()
 
     def get_name(self):
@@ -125,7 +152,9 @@ class LocalController(hollow_controller.HollowController):
             return {}
         message = f"Mapping path: {self._path}"
         self.log_message(message, logging.INFO)
-        return build_fs_map(self._path, levels)
+        if self._exclude:
+            self.log_message(f"Skipping: {', '.join(sorted(self._exclude))}", logging.INFO)
+        return build_fs_map(self._path, levels, self._exclude)
 
     def get_data(self, include_comments=False, limit=None):
         if not self._path:

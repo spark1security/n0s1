@@ -55,6 +55,12 @@ class ScanResult(BaseModel):
     next_cursor: Optional[str] = None
     usage: Usage
     ai_analysis_status: Optional[str] = None
+    # How the scan ran: "community" (no n0s1 API key, or it was rejected) or "professional".
+    mode: Optional[str] = None
+    # Whether the n0s1 backend stored the (redacted) report.
+    uploaded: Optional[bool] = None
+    # Anything the caller should tell the user: a rejected key, a failed upload, an error.
+    message: Optional[str] = None
 
 
 class Status(BaseModel):

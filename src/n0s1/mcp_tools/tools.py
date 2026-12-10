@@ -65,8 +65,22 @@ def _dispatch_scan(target: str, scanner_kwargs: dict, ctx: ToolContext):
         (report_json, sensitive_json, raw_chars_scanned) tuple.
     """
     s = _scanner.SecretScanner(target=target, **scanner_kwargs)
+    s.stop_event = getattr(ctx, "stop_event", None)
     report_json = s.scan()
-    return report_json, s.report_sensitive_json, s.raw_chars_scanned
+    return report_json, s.report_sensitive_json, s.raw_chars_scanned, scan_outcome(s)
+
+
+def scan_outcome(s) -> dict:
+    """mode / uploaded / message of a finished SecretScanner.scan(), for ScanResult."""
+    def typed(name, kind):
+        value = getattr(s, name, None)
+        return value if isinstance(value, kind) else None
+    mode = typed("mode", str)
+    uploaded = typed("uploaded", bool)
+    message = typed("connection_warning", str)
+    if message is None and mode == "professional" and uploaded is False:
+        message = "The scan ran, but its report could not be uploaded to the n0s1 backend."
+    return {"mode": mode, "uploaded": uploaded, "message": message}
 
 
 def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[Finding]:
@@ -147,7 +161,7 @@ def _run_platform_scan(
     error_msg: Optional[str] = None
 
     try:
-        report_json, sensitive_json, raw_chars = _dispatch_scan(target, scanner_kwargs, ctx)
+        report_json, sensitive_json, raw_chars, outcome = _dispatch_scan(target, scanner_kwargs, ctx)
         backend_uuid = report_json.get("uuid") if report_json else None
         if backend_uuid:
             report_uuid = backend_uuid
@@ -160,13 +174,15 @@ def _run_platform_scan(
             summary=summary,
             findings=findings,
             usage=use,
-            ai_analysis_status="pending" if ai_analysis else None,
+            ai_analysis_status="pending" if ai_analysis and outcome.get("uploaded") is not False else None,
+            **outcome,
         )
     except Exception as exc:
         error_msg = str(exc)
         result = ScanResult(
             report_uuid=report_uuid,
             status="failed",
+            message=f"Scan failed: {error_msg}",
             summary=ScanSummary(total_findings=0, by_severity={}, by_type={}),
             usage=Usage(
                 tokens_in_estimate=0,
@@ -241,6 +257,7 @@ def scan_jira(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Jira workspace for leaked secrets.
@@ -269,6 +286,8 @@ def scan_jira(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "jira_scan",
         kwargs,
@@ -293,6 +312,7 @@ def scan_confluence(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Confluence workspace for leaked secrets.
@@ -320,6 +340,8 @@ def scan_confluence(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "confluence_scan",
         kwargs,
@@ -342,6 +364,7 @@ def scan_slack(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Slack workspace for leaked secrets.
@@ -366,6 +389,8 @@ def scan_slack(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "slack_scan",
         kwargs,
@@ -389,6 +414,7 @@ def scan_asana(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan an Asana workspace for leaked secrets.
@@ -412,6 +438,8 @@ def scan_asana(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "asana_scan",
         kwargs,
@@ -434,6 +462,7 @@ def scan_linear(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Linear workspace for leaked secrets.
@@ -457,6 +486,8 @@ def scan_linear(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "linear_scan",
         kwargs,
@@ -479,6 +510,7 @@ def scan_zendesk(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Zendesk workspace for leaked secrets.
@@ -503,6 +535,8 @@ def scan_zendesk(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "zendesk_scan",
         kwargs,
@@ -525,6 +559,7 @@ def scan_wrike(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Wrike workspace for leaked secrets.
@@ -547,6 +582,8 @@ def scan_wrike(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "wrike_scan",
         kwargs,
@@ -570,6 +607,7 @@ def scan_github(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a GitHub repository for leaked secrets.
@@ -604,6 +642,8 @@ def scan_github(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "github_scan",
         kwargs,
@@ -628,6 +668,7 @@ def scan_gitlab(
     n0s1_token: Optional[str] = None,
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
+    max_items: Optional[int] = None,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a GitLab project for leaked secrets.
@@ -665,6 +706,8 @@ def scan_gitlab(
         kwargs["n0s1_token"] = n0s1_token
     if report_uuid:
         kwargs["report_uuid"] = report_uuid
+    if max_items:
+        kwargs["max_items"] = max_items
     return _run_platform_scan(
         "gitlab_scan",
         kwargs,
