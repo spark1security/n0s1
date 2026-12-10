@@ -29,6 +29,7 @@ from n0s1.mcp_tools.tools import (
     scan_slack,
     scan_wrike,
     scan_zendesk,
+    scan_outcome,
 )
 from n0s1.mcp_tools.usage import usage_block
 
@@ -46,6 +47,7 @@ __all__ = [
     "Usage",
     # Helpers (for transport-layer local tools such as scan_local)
     "redact_match",
+    "scan_outcome",
     "usage_block",
     # Tools
     "scan_jira",
