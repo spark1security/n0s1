@@ -161,3 +161,25 @@ class ScanOutcomeTest(unittest.TestCase):
         self.assertEqual(scan_outcome(s)["uploaded"], False)
         self.assertIn("could not be uploaded", scan_outcome(s)["message"])
         self.assertEqual(scan_outcome(MagicMock()), {"mode": None, "uploaded": None, "message": None})
+
+
+class StopEventThroughContextTest(unittest.TestCase):
+    def test_a_cancelled_platform_scan_fails_with_a_message(self):
+        from n0s1.mcp_tools import tools
+        from n0s1.mcp_tools.context import ToolContext
+        stop = threading.Event()
+        stop.set()
+        seen = {}
+
+        class FakeScanner:
+            def __init__(self, **kw):
+                self.stop_event = None
+            def scan(self):
+                seen["stop_event"] = self.stop_event
+                raise scanner.ScanCancelled("Scan stopped after 0 item(s).")
+
+        with patch.object(tools._scanner, "SecretScanner", FakeScanner):
+            result = tools.scan_slack(api_key="k", ctx=ToolContext(stop_event=stop))
+        self.assertIs(seen["stop_event"], stop)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("Scan stopped", result.message)

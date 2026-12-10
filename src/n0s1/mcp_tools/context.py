@@ -4,7 +4,7 @@ Tool functions must read all transport-specific state from this object and
 must not import any transport (stdio, HTTP) modules themselves.
 """
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
@@ -19,6 +19,8 @@ class ToolContext:
         on_scan_event: optional callback fired once per scan_* call with a
             dict containing at minimum report_uuid, tool_name,
             tokens_in_estimate, tokens_out_actual, tokens_saved_estimate.
+        stop_event: optional threading.Event; the transport sets it when the client
+            cancels the call, and the running scan stops at its next item.
     """
 
     user_id: Optional[str] = None
@@ -26,3 +28,4 @@ class ToolContext:
     agent_session_id: Optional[str] = None
     runner: str = "DOCKER"
     on_scan_event: Optional[Callable[[dict], None]] = None
+    stop_event: Optional[Any] = None

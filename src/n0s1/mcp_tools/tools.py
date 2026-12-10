@@ -65,6 +65,7 @@ def _dispatch_scan(target: str, scanner_kwargs: dict, ctx: ToolContext):
         (report_json, sensitive_json, raw_chars_scanned) tuple.
     """
     s = _scanner.SecretScanner(target=target, **scanner_kwargs)
+    s.stop_event = getattr(ctx, "stop_event", None)
     report_json = s.scan()
     return report_json, s.report_sensitive_json, s.raw_chars_scanned, scan_outcome(s)
 
