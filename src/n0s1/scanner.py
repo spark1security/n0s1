@@ -812,7 +812,11 @@ class SecretScanner():
         Returns the current ai_analysis_status string, or one of the sentinel
         values "error" (misconfiguration / HTTP failure) and "submitted"
         (first-time submission with no prior UUID).
+
+        After a status other than waiting_client, self.backend_report holds the
+        report as the backend stores it (ai_report verdicts included).
         """
+        self.backend_report = None
         N0S1_TOKEN = self.n0s1_token or os.getenv("N0S1_TOKEN")
         if not N0S1_TOKEN:
             self.log_message("n0s1 API key is required for the analyze command. Use --n0s1-api-key or set the N0S1_TOKEN environment variable.")
@@ -941,6 +945,8 @@ class SecretScanner():
             # backend's view (n0s1_tasks, ai_report, ...). Callers decide whether
             # to call again from the report, not from the exit code.
             self._save_report(report_file_path, local_report, status_data.get("report"), n0s1_tasks)
+            if isinstance(status_data.get("report"), dict):
+                self.backend_report = status_data["report"]
 
             if ai_status == "complete":
                 self.log_message(f"AI analysis complete for report [{report_uuid}].")

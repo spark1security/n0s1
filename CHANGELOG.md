@@ -2,6 +2,19 @@
 
 All notable changes to n0s1 will be documented here.
 
+## [v1.2.10]
+
+### Added
+- MCP: findings carry their AI analysis verdict once there is one: `id`, `leak_status`,
+  `leak_reason`, `rule_result` and `analysis` (a live credential's identity, metadata and
+  capabilities). The fields are left out before a verdict, so findings without one are unchanged.
+- MCP: `analyze_report` returns `verdicts`, the number of findings per `leak_status`, and its
+  message points to `get_scan_findings`.
+- MCP: `get_scan_findings` reads the backend's copy of an uploaded scan, or of a UUID the process
+  doesn't know, when an API key is available (`n0s1_token` argument, else `N0S1_TOKEN`). Verdicts
+  written after the scan used to be missing, and a UUID from before a restart raised an error.
+- `SecretScanner.backend_report`: after `analyze()`, the report as the backend stores it.
+
 ## [v1.2.9]
 
 ### Changed
