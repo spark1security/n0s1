@@ -66,7 +66,20 @@ def _dispatch_scan(target: str, scanner_kwargs: dict, ctx: ToolContext):
     """
     s = _scanner.SecretScanner(target=target, **scanner_kwargs)
     report_json = s.scan()
-    return report_json, s.report_sensitive_json, s.raw_chars_scanned
+    return report_json, s.report_sensitive_json, s.raw_chars_scanned, scan_outcome(s)
+
+
+def scan_outcome(s) -> dict:
+    """mode / uploaded / message of a finished SecretScanner.scan(), for ScanResult."""
+    def typed(name, kind):
+        value = getattr(s, name, None)
+        return value if isinstance(value, kind) else None
+    mode = typed("mode", str)
+    uploaded = typed("uploaded", bool)
+    message = typed("connection_warning", str)
+    if message is None and mode == "professional" and uploaded is False:
+        message = "The scan ran, but its report could not be uploaded to the n0s1 backend."
+    return {"mode": mode, "uploaded": uploaded, "message": message}
 
 
 def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[Finding]:
@@ -147,7 +160,7 @@ def _run_platform_scan(
     error_msg: Optional[str] = None
 
     try:
-        report_json, sensitive_json, raw_chars = _dispatch_scan(target, scanner_kwargs, ctx)
+        report_json, sensitive_json, raw_chars, outcome = _dispatch_scan(target, scanner_kwargs, ctx)
         backend_uuid = report_json.get("uuid") if report_json else None
         if backend_uuid:
             report_uuid = backend_uuid
@@ -160,13 +173,15 @@ def _run_platform_scan(
             summary=summary,
             findings=findings,
             usage=use,
-            ai_analysis_status="pending" if ai_analysis else None,
+            ai_analysis_status="pending" if ai_analysis and outcome.get("uploaded") is not False else None,
+            **outcome,
         )
     except Exception as exc:
         error_msg = str(exc)
         result = ScanResult(
             report_uuid=report_uuid,
             status="failed",
+            message=f"Scan failed: {error_msg}",
             summary=ScanSummary(total_findings=0, by_severity={}, by_type={}),
             usage=Usage(
                 tokens_in_estimate=0,

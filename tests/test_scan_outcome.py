@@ -152,3 +152,12 @@ class McpMaxItemsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanOutcomeTest(unittest.TestCase):
+    def test_outcome_fields(self):
+        from n0s1.mcp_tools.tools import scan_outcome
+        s = MagicMock(mode="professional", uploaded=False, connection_warning=None)
+        self.assertEqual(scan_outcome(s)["uploaded"], False)
+        self.assertIn("could not be uploaded", scan_outcome(s)["message"])
+        self.assertEqual(scan_outcome(MagicMock()), {"mode": None, "uploaded": None, "message": None})

@@ -20,6 +20,8 @@ All notable changes to n0s1 will be documented here.
   `--limit` stays the page size of each platform request.
 - `SecretScanner.mode`, `.uploaded` and `.connection_warning` describe the last scan's outcome;
   `SecretScanner.stop_event` (a `threading.Event`) stops a running scan (`ScanCancelled`).
+- `ScanResult` has optional `mode`, `uploaded` and `message` fields, filled by the MCP scan tools,
+  so a client can tell the user whether the report reached n0s1 and why not.
 
 ### Fixed
 - A failed report upload no longer replaces the scan report with `None`: the findings are kept
