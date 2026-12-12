@@ -128,9 +128,16 @@ def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[F
                 leak_reason=verdict.get("leak_reason"),
                 rule_result=verdict.get("rule_result"),
                 analysis=_verdict_analysis((f.get("ai_report") or {}).get("analysis")),
+                branches=finding_branches(f),
             )
         )
     return results
+
+
+def finding_branches(finding: dict) -> Optional[List[str]]:
+    """The git branches a report finding was found on (details.git.branches), else None."""
+    branches = ((finding.get("details") or {}).get("git") or {}).get("branches")
+    return [str(b) for b in branches] if branches else None
 
 
 def _verdict_analysis(analysis) -> Optional[dict]:
@@ -645,6 +652,7 @@ def scan_github(
     since: Optional[str] = None,
     *,
     branch: Optional[str] = None,
+    clone: bool = False,
     scope: Optional[str] = None,
     api_key: Optional[str] = None,
     report_format: str = "n0s1",
@@ -662,6 +670,10 @@ def scan_github(
         repo: "owner/repo" or just "owner" to scan all repos for that owner.
         branch: specific branch to scan (optional).
         scope: raw search query e.g. "search:org:myorg" (optional).
+        clone: scan a temporary clone instead of the API (optional, default False): bare,
+            latest commit of every branch, deleted after each repository. Much faster for
+            repos with many branches and free of API rate limits; each file version is
+            scanned once, and its findings list the branches holding it.
 
     Credentials are read from the GITHUB_TOKEN env var, or may be passed
     directly via api_key for backwards compatibility.
@@ -680,6 +692,8 @@ def scan_github(
     }
     if branch:
         kwargs["branch"] = branch
+    if clone:
+        kwargs["clone"] = True
     if scope:
         kwargs["scope"] = scope
     if api_key:
@@ -706,6 +720,7 @@ def scan_gitlab(
     *,
     server: Optional[str] = None,
     branch: Optional[str] = None,
+    clone: bool = False,
     scope: Optional[str] = None,
     api_key: Optional[str] = None,
     report_format: str = "n0s1",
@@ -723,6 +738,10 @@ def scan_gitlab(
         repo: "group/project" or just "group" to scan all projects.
         server: GitLab server URL (default: https://gitlab.com).
         branch: specific branch to scan (optional).
+        clone: scan a temporary clone instead of the API (optional, default False): bare,
+            latest commit of every branch, deleted after each repository. Much faster for
+            repos with many branches and free of API rate limits; each file version is
+            scanned once, and its findings list the branches holding it.
 
     Credentials are read from GITLAB_TOKEN env var;
     server defaults to GITLAB_URL or https://gitlab.com.
@@ -744,6 +763,8 @@ def scan_gitlab(
         kwargs["server"] = server
     if branch:
         kwargs["branch"] = branch
+    if clone:
+        kwargs["clone"] = True
     if scope:
         kwargs["scope"] = scope
     if api_key:

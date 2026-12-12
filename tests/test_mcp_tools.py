@@ -507,6 +507,32 @@ class TestToolFunctions(unittest.TestCase):
         self.assertEqual(call_kwargs.get("owner"), "mygroup")
         self.assertEqual(call_kwargs.get("repo"), "myproject")
 
+    def test_scan_github_and_gitlab_pass_clone_only_when_asked(self):
+        from n0s1.mcp_tools.tools import scan_github, scan_gitlab
+        for tool in (scan_github, scan_gitlab):
+            for clone, expected in ((True, True), (False, None)):
+                with self.subTest(tool=tool.__name__, clone=clone), \
+                        patch("n0s1.mcp_tools.tools._scanner.SecretScanner") as MockScanner:
+                    MockScanner.return_value = _make_mock_scanner()
+                    tool("org/repo", clone=clone, ctx=_patched_ctx())
+                    self.assertEqual(MockScanner.call_args[1].get("clone"), expected)
+
+    def test_findings_list_their_git_branches(self):
+        from n0s1.mcp_tools.tools import _build_findings
+        report = {"findings": {
+            "f1": {"url": "https://github.com/o/r/blob/abc123/a.py#L3", "secret": "<REDACTED>",
+                   "details": {"matched_regex_config": {"id": "github-pat"},
+                               "git": {"branches": ["main", "dev"], "commit": "abc123"}}},
+            "f2": {"url": "https://github.com/o/r/blob/main/b.py#L1", "secret": "<REDACTED>",
+                   "details": {"matched_regex_config": {"id": "github-pat"}}},
+        }}
+        by_file = {f.file: f for f in _build_findings(report, None)}
+        git_finding = by_file["https://github.com/o/r/blob/abc123/a.py#L3"]
+        self.assertEqual((git_finding.branches, git_finding.line), (["main", "dev"], 3))
+        self.assertEqual(git_finding.model_dump()["branches"], ["main", "dev"])
+        # Left out of the output, not null, when the scan did not read git.
+        self.assertNotIn("branches", by_file["https://github.com/o/r/blob/main/b.py#L1"].model_dump())
+
     def test_failed_scan_returns_failed_status(self):
         from n0s1.mcp_tools.tools import scan_jira
         ctx = _patched_ctx()
