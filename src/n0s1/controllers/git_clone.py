@@ -27,7 +27,8 @@ def parse_branch_filter(branch):
     return names or None
 
 
-def iter_cloned_files(controller, clone_url, username, token, url_for, branch=None, insecure=False):
+def iter_cloned_files(controller, clone_url, username, token, url_for, branch=None, insecure=False,
+                      history=False):
     """Clone clone_url and yield controller.pack_data(text, url) for every distinct file of its
     branches. url_for(ref, path) builds the file's web URL for a branch name or a commit SHA.
 
@@ -35,20 +36,27 @@ def iter_cloned_files(controller, clone_url, username, token, url_for, branch=No
     link opens the exact content that leaked even after the branch moves on. Its finding_id_url
     is the branch URL, so a finding keeps its ID across scans while the file is unchanged, and
     matches the ID the API mode gives it. Errors are logged, not raised, so one repository
-    failing to clone does not stop the scan of the others."""
-    controller.log_message(f"Cloning {clone_url} (bare, latest commit of each branch) into a temporary "
-                           f"folder; it is deleted after the scan.", logging.INFO)
+    failing to clone does not stop the scan of the others.
+
+    history: clone the whole history, not only the latest commits, and also yield every older
+    file version of the branches, at the commit that introduced it (its permalink is stable, so
+    it is the finding's ID URL too)."""
+    what = "whole history" if history else "latest commit of each branch"
+    controller.log_message(f"Cloning {clone_url} (bare, {what}) into a temporary folder; it is deleted "
+                           f"after the scan.", logging.INFO)
     try:
-        with gitrepo.cloned_repo(clone_url, username=username, token=token, depth=1,
-                                 insecure=insecure) as repo:
+        with gitrepo.cloned_repo(clone_url, username=username, token=token,
+                                 depth=None if history else 1, insecure=insecure) as repo:
             branches = gitrepo.select_branches(repo, branch_filter=parse_branch_filter(branch),
                                                strip_remote=True)
             controller.log_message(f"Scanning [{len(branches)}] branch(es) from the clone "
                                    f"(read with {repo.backend}): {', '.join(b.name for b in branches)}",
                                    logging.INFO)
             total = 0
+            seen = set()
             for git_file in gitrepo.iter_branch_files(
-                    repo, branches=branches, log=lambda m: controller.log_message(m, logging.WARNING)):
+                    repo, branches=branches, seen=seen,
+                    log=lambda m: controller.log_message(m, logging.WARNING)):
                 text = decoders.file_bytes_to_text(git_file.data)
                 if not text:
                     continue
@@ -63,6 +71,23 @@ def iter_cloned_files(controller, clone_url, username, token, url_for, branch=No
                 ticket["git"] = {"path": git_file.path, "branches": git_file.branches,
                                  "commit": git_file.commit, "blob": git_file.blob_id}
                 yield ticket
+            if history:
+                controller.log_message(f"Scanning the history of {clone_url}", logging.INFO)
+                for git_file in gitrepo.iter_history_files(
+                        repo, branches, seen=seen,
+                        log=lambda m: controller.log_message(m, logging.WARNING)):
+                    text = decoders.file_bytes_to_text(git_file.data)
+                    if not text:
+                        continue
+                    total += 1
+                    url = url_for(git_file.commit, urllib.parse.quote(git_file.path, safe="/"))
+                    ticket = controller.pack_data(text, url)
+                    ticket["finding_id_url"] = url_for(git_file.commit, git_file.path)
+                    ticket["git"] = {"path": git_file.path, "commit": git_file.commit,
+                                     "blob": git_file.blob_id, "history": True}
+                    ticket["git_branches_lookup"] = (
+                        lambda c=git_file.commit: gitrepo.branch_names_containing(repo, c, strip_remote=True))
+                    yield ticket
             controller.log_message(f"Scanned [{total}] distinct file version(s) from {clone_url}",
                                    logging.INFO)
     except gitrepo.GitError as e:

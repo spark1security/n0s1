@@ -264,6 +264,15 @@ def init_argparse() -> argparse.ArgumentParser:
              "out; each file version is scanned once, and versions identical to the working tree "
              "are skipped. Uses git when installed, else the bundled dulwich library."
     )
+    local_scan_parser.add_argument(
+        "--git-history",
+        dest="git_history",
+        action="store_true",
+        help="Implies --git-branches, then also scans every older file version in the history of "
+             "those branches: a secret committed and deleted later is still there. Each version is "
+             "scanned once and reported at the commit that added it, as <repo>@<commit>:<path>. "
+             "Slower on repos with a long history."
+    )
 
     slack_scan_parser = subparsers.add_parser(
         "slack_scan", help="Scan Slack messages", parents=[parent_parser]
@@ -348,6 +357,14 @@ def init_argparse() -> argparse.ArgumentParser:
              "downloaded to this machine."
     )
     github_scan_parser.add_argument(
+        "--git-history",
+        dest="git_history",
+        action="store_true",
+        help="With --clone: clone the whole history instead of the latest commits, and also scan "
+             "every older file version of the branches, reported at the commit that added it (a "
+             "secret committed and deleted later is still in the history). Slower to clone."
+    )
+    github_scan_parser.add_argument(
         "--api-key",
         dest="api_key",
         nargs="?",
@@ -396,6 +413,14 @@ def init_argparse() -> argparse.ArgumentParser:
              "file version is scanned once, with the branches holding it in the report. The clone is "
              "deleted after each repository is scanned. Opt-in, as the repository content is "
              "downloaded to this machine."
+    )
+    gitlab_scan_parser.add_argument(
+        "--git-history",
+        dest="git_history",
+        action="store_true",
+        help="With --clone: clone the whole history instead of the latest commits, and also scan "
+             "every older file version of the branches, reported at the commit that added it (a "
+             "secret committed and deleted later is still in the history). Slower to clone."
     )
     gitlab_scan_parser.add_argument(
         "--api-key",
@@ -584,7 +609,7 @@ def main():
     if command == "local_scan":
         secret_scanner.set(scan_path=args.path, exclude=args.exclude,
                            default_excludes=not args.no_default_excludes,
-                           git_branches=args.git_branches)
+                           git_branches=args.git_branches, git_history=args.git_history)
     else:
         secret_scanner.set(api_key=args.api_key)
 
@@ -596,7 +621,9 @@ def main():
         secret_scanner.set(owner=args.owner)
         secret_scanner.set(repo=args.repo)
         secret_scanner.set(branch=args.branch)
-        secret_scanner.set(clone=args.clone)
+        if args.git_history and not args.clone:
+            parser.error(f"{command} --git-history needs --clone: the history is read from a clone")
+        secret_scanner.set(clone=args.clone, git_history=args.git_history)
 
     date_utc = secret_scanner.get_report().get("scan_date", {}).get("date_utc", "")
     message = f"n0s1 secret scanner version [{scanner.n0s1_version}] - Scan date: {date_utc}"

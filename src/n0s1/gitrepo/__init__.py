@@ -8,8 +8,12 @@ Two backends behind one interface (list branches, list a commit's files, read a 
 
 iter_branch_files walks the files of every branch and yields each distinct (path, content) once,
 with the branches it is on, so 20 branches sharing most files cost little more than one.
-cloned_repo makes a bare, shallow clone of a remote repository in a temporary folder that is
-removed afterwards; the token goes in an HTTP header, never in the URL or the clone's config.
+iter_history_files then walks every commit of those branches, oldest first, and yields each file
+version no branch holds anymore, once, at the commit that introduced it: a secret committed and
+deleted later is still in the history.
+cloned_repo makes a bare clone (shallow, or with the whole history) of a remote repository in a
+temporary folder that is removed afterwards; the token goes in an HTTP header, never in the URL
+or the clone's config.
 """
 import base64
 import contextlib
@@ -44,7 +48,8 @@ class GitFile(NamedTuple):
     blob_id: str
     branches: list  # branch names holding this exact content at this path, default branch first
     data: bytes
-    commit: str = ""  # the commit of branches[0], for permalinks
+    commit: str = ""  # the commit of branches[0], for permalinks; for history, the one adding it
+    history: bool = False  # only in the history: on no branch's latest commit anymore
 
 
 def _branch_name(ref, strip_remote):
@@ -54,6 +59,20 @@ def _branch_name(ref, strip_remote):
     if strip_remote and "/" in name:
         return name.split("/", 1)[1]
     return name
+
+
+def _split_nul(stream, chunk_size=1 << 16):
+    """The NUL-separated tokens of a binary stream, read as they come."""
+    pending = b""
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            break
+        pending += chunk
+        *tokens, pending = pending.split(b"\0")
+        yield from tokens
+    if pending:
+        yield pending
 
 
 # ---------------------------------------------------------------------------------------------
@@ -130,7 +149,8 @@ class CliRepo:
             yield (path.decode("utf-8", "surrogateescape"), int(mode, 8), blob_id.decode(),
                    int(size) if size != b"-" else None)
 
-    def read_blob(self, blob_id):
+    def read_blob(self, blob_id, max_size=None):
+        """The blob's content; None when it is missing or bigger than max_size (not read)."""
         if self._cat_file is None:
             self._cat_file = subprocess.Popen(
                 ["git", "-c", "core.fsmonitor=false", "-C", self.path, "cat-file", "--batch"],
@@ -142,9 +162,63 @@ class CliRepo:
         if len(header) != 3:  # "<id> missing"
             return None
         size = int(header[2])
+        if max_size is not None and size > max_size:
+            remaining = size + 1  # the content and its newline, discarded without holding it
+            while remaining > 0:
+                chunk = proc.stdout.read(min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            return None
         data = proc.stdout.read(size)
         proc.stdout.read(1)  # the newline after the content
         return data
+
+    def history_changes(self, commits):
+        """(commit, path, mode, blob_id) for every file version each commit reachable from commits
+        adds or changes, parents before children, so a blob first shows up where it was added.
+        Merges are compared with each parent; the root commit adds all its files."""
+        if not commits:
+            return
+        rev_list = subprocess.Popen(
+            ["git", "-c", "core.fsmonitor=false", "-C", self.path, "rev-list", "--reverse",
+             "--topo-order", *commits, "--"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_git_env())
+        diff_tree = subprocess.Popen(
+            ["git", "-c", "core.fsmonitor=false", "-C", self.path, "diff-tree", "--stdin", "-r",
+             "--root", "-m", "--no-renames", "-z"],
+            stdin=rev_list.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_git_env())
+        rev_list.stdout.close()  # diff-tree owns the pipe now
+        try:
+            commit, meta = None, None
+            for token in _split_nul(diff_tree.stdout):
+                if meta is not None:  # the path after a ":<modes> <ids> <status>" record
+                    parts = meta.split()
+                    if parts[4][:1] in (b"A", b"M", b"T", b"C"):
+                        yield (commit, token.decode("utf-8", "surrogateescape"), int(parts[1], 8),
+                               parts[3].decode())
+                    meta = None
+                elif token.startswith(b":"):
+                    meta = token[1:]
+                elif token:
+                    commit = token.strip().decode()
+        finally:
+            diff_tree.stdout.close()
+            for proc in (diff_tree, rev_list):
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    def branches_containing(self, commit):
+        out = self._run("for-each-ref", "--contains", commit, "--format=%(refname)%00%(symref)",
+                        "refs/heads", "refs/remotes")
+        refs = []
+        for line in out.decode("utf-8", "surrogateescape").splitlines():
+            ref, symref = line.split("\0")
+            if not symref:
+                refs.append(ref)
+        return refs
 
     def close(self):
         if self._cat_file is not None:
@@ -196,11 +270,46 @@ class DulwichRepo:
         for entry in store.iter_tree_contents(tree):
             yield entry.path.decode("utf-8", "surrogateescape"), entry.mode, entry.sha.decode(), None
 
-    def read_blob(self, blob_id):
+    def read_blob(self, blob_id, max_size=None):
         try:
-            return self._repo.object_store[blob_id.encode()].as_raw_string()
+            data = self._repo.object_store[blob_id.encode()].as_raw_string()
         except KeyError:
             return None
+        return None if max_size is not None and len(data) > max_size else data
+
+    def history_changes(self, commits):
+        from dulwich.diff_tree import CHANGE_ADD, CHANGE_COPY, CHANGE_MODIFY, tree_changes
+        from dulwich.walk import ORDER_TOPO
+        if not commits:
+            return
+        store = self._repo.object_store
+        walker = self._repo.get_walker(include=[c.encode() for c in commits], order=ORDER_TOPO,
+                                       reverse=True)
+        for entry in walker:
+            commit = entry.commit
+            parent_trees = []
+            for parent in commit.parents or [None]:
+                try:
+                    parent_trees.append(self._repo[parent].tree if parent else None)
+                except KeyError:  # the parent is cut off in a shallow repo: a root commit
+                    parent_trees.append(None)
+            for parent_tree in parent_trees:
+                for change in tree_changes(store, parent_tree, commit.tree):
+                    if change.type in (CHANGE_ADD, CHANGE_MODIFY, CHANGE_COPY) and change.new.sha:
+                        yield (commit.id.decode(), change.new.path.decode("utf-8", "surrogateescape"),
+                               change.new.mode, change.new.sha.decode())
+
+    def branches_containing(self, commit):
+        if not hasattr(self, "_reachable"):
+            self._reachable = {}
+        refs = []
+        for ref, tip in self.branches():
+            if ref not in self._reachable:
+                walker = self._repo.get_walker(include=[tip.encode()])
+                self._reachable[ref] = {entry.commit.id.decode() for entry in walker}
+            if commit in self._reachable[ref]:
+                refs.append(ref)
+        return refs
 
     def close(self):
         self._repo.close()
@@ -282,12 +391,14 @@ def select_branches(repo, branch_filter=None, strip_remote=False):
 
 
 def iter_branch_files(repo, branches=None, excluded=None, prefix="", skip=None, max_size=MAX_BLOB_SIZE,
-                      strip_remote=False, log=None):
+                      strip_remote=False, log=None, seen=None):
     """Every distinct (path, content) across the branches, once, as GitFile.
 
     branches: the Branch list to walk (default: all of select_branches). excluded(path) -> True
     drops a path; prefix keeps only paths under it; skip(path, blob_id) -> True drops content
     already scanned elsewhere (as an unchanged working-tree file); blobs over max_size are skipped.
+    seen, a set, receives the id of every blob scanned or skipped as already scanned, so
+    iter_history_files can leave them out.
     """
     if branches is None:
         branches = select_branches(repo, strip_remote=strip_remote)
@@ -314,12 +425,46 @@ def iter_branch_files(repo, branches=None, excluded=None, prefix="", skip=None, 
                 names.append(branch.name)
     commits = {branch.name: branch.commit for branch in branches}
     for (path, blob_id), names in groups.items():
+        if seen is not None:
+            seen.add(blob_id)
         if skip and skip(path, blob_id):
             continue
-        data = repo.read_blob(blob_id)
-        if data is None or len(data) > max_size:
+        data = repo.read_blob(blob_id, max_size)
+        if data is None:
             continue
         yield GitFile(path, blob_id, names, data, commits.get(names[0], ""))
+
+
+def iter_history_files(repo, branches, excluded=None, prefix="", seen=None, max_size=MAX_BLOB_SIZE,
+                       log=None):
+    """Every file version in the history of the branches that is not in seen (the blobs
+    iter_branch_files already covered), once, as a GitFile with history=True at the commit that
+    introduced it (path: where it was added). branches is empty: see branch_names_containing."""
+    seen = set() if seen is None else seen
+    prefix = prefix.strip("/")
+    try:
+        for commit, path, mode, blob_id in repo.history_changes([b.commit for b in branches]):
+            if mode not in FILE_MODES or blob_id in seen:
+                continue
+            if prefix and path != prefix and not path.startswith(prefix + "/"):
+                continue
+            if excluded and excluded(path):
+                continue
+            seen.add(blob_id)
+            data = repo.read_blob(blob_id, max_size)
+            if data is None:
+                continue
+            yield GitFile(path, blob_id, [], data, commit, history=True)
+    except GitError as e:
+        if log:
+            log(f"Unable to read the history: {e}")
+
+
+def branch_names_containing(repo, commit, strip_remote=False):
+    """Names of the branches whose history holds commit, default branch first (as select_branches
+    orders them)."""
+    containing = {_branch_name(ref, strip_remote) for ref in repo.branches_containing(commit)}
+    return [b.name for b in select_branches(repo, strip_remote=strip_remote) if b.name in containing]
 
 
 # ---------------------------------------------------------------------------------------------

@@ -163,7 +163,8 @@ class LocalController(hollow_controller.HollowController):
         self._path = config.get("scan_path", "")
         self._path = os.path.expanduser(self._path or "")
         self._exclude = excludes_for(config.get("exclude"), config.get("default_excludes", True))
-        self._git_branches = bool(config.get("git_branches", False))
+        self._git_history = bool(config.get("git_history", False))
+        self._git_branches = bool(config.get("git_branches", False)) or self._git_history
         return self.is_connected()
 
     def get_name(self):
@@ -225,7 +226,8 @@ class LocalController(hollow_controller.HollowController):
 
     def _get_git_branches_data(self, fs_map):
         """Files of every branch of every repository, read from git without checking out. Content
-        identical to the working-tree file at the same path is skipped: it was just scanned."""
+        identical to the working-tree file at the same path is skipped: it was just scanned. With
+        git_history, then every older file version of those branches, at the commit adding it."""
         total_files = 0
         for repo_path, prefix in self._git_repos(fs_map):
             try:
@@ -248,8 +250,9 @@ class LocalController(hollow_controller.HollowController):
                     except OSError:
                         return False
 
+                seen = set()
                 files = gitrepo.iter_branch_files(
-                    repo, branches=branches, prefix=prefix, skip=same_as_worktree,
+                    repo, branches=branches, prefix=prefix, skip=same_as_worktree, seen=seen,
                     excluded=lambda path: _path_excluded(path, self._exclude),
                     log=lambda m: self.log_message(m, logging.WARNING))
                 for git_file in files:
@@ -262,10 +265,28 @@ class LocalController(hollow_controller.HollowController):
                                                          "branches": git_file.branches,
                                                          "commit": git_file.commit,
                                                          "blob": git_file.blob_id})
+                if self._git_history:
+                    self.log_message(f"Scanning the history of {repo_path}", logging.INFO)
+                    history = gitrepo.iter_history_files(
+                        repo, branches, prefix=prefix, seen=seen,
+                        excluded=lambda path: _path_excluded(path, self._exclude),
+                        log=lambda m: self.log_message(m, logging.WARNING))
+                    for git_file in history:
+                        text = decoders.file_bytes_to_text(git_file.data)
+                        if not text:
+                            continue
+                        total_files += 1
+                        url = f"{repo_path}@{git_file.commit[:12]}:{git_file.path}"
+                        ticket = self.pack_data(url, text, git={
+                            "repo": repo_path, "path": git_file.path, "commit": git_file.commit,
+                            "blob": git_file.blob_id, "history": True})
+                        ticket["git_branches_lookup"] = (
+                            lambda r=repo, c=git_file.commit: gitrepo.branch_names_containing(r, c))
+                        yield ticket
             finally:
                 repo.close()
-        self.log_message(f"Total of [{total_files}] file version(s) scanned from git branches that differ "
-                         f"from the working tree", logging.INFO)
+        self.log_message(f"Total of [{total_files}] file version(s) scanned from git that differ from the "
+                         f"working tree", logging.INFO)
 
     def post_comment(self, issue, comment):
         message = f"Unable to post comment to {issue} using {self.get_name()}!"

@@ -348,5 +348,134 @@ class PlatformCloneModeTest(unittest.TestCase):
         self.assertEqual(second["id"], first["id"])
 
 
+
+def make_history_repo(root):
+    """main: a.txt; history: secret.txt added then deleted on main; feature adds then deletes
+    vendor/key.txt; old.txt changes (its first version is history only)."""
+    repo = os.path.join(root, "hist")
+    os.makedirs(repo)
+    _git(repo, "init", "-q")
+    _commit(repo, {"a.txt": "hello\n", "old.txt": "v1\n"}, "one")
+    _commit(repo, {"secret.txt": f"token = {SAMPLE_MATCH}\n"}, "add secret")
+    _git(repo, "rm", "-q", "secret.txt")
+    _commit(repo, {"old.txt": "v2\n"}, "remove secret")
+    _git(repo, "checkout", "-qb", "feature")
+    _commit(repo, {"vendor/key.txt": "vendored\n"}, "vendor")
+    _git(repo, "rm", "-q", "vendor/key.txt")
+    _commit(repo, {"f.txt": "f\n"}, "unvendor")
+    _git(repo, "checkout", "-q", "main")
+    return repo
+
+
+def _rev(repo, rev):
+    return subprocess.run(["git", "rev-parse", rev], cwd=repo, capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+@unittest.skipUnless(HAS_GIT, "git is needed to build the test repositories")
+class HistoryTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.repo_path = make_history_repo(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def _walk(self, path=None, backend="git", **kw):
+        repo = gitrepo.open_repo(path or self.repo_path, backend=backend)
+        try:
+            branches = gitrepo.select_branches(repo)
+            seen = set()
+            tips = {f.path for f in gitrepo.iter_branch_files(repo, branches=branches, seen=seen)}
+            history = [(f.path, f.data, f.commit, f.history,
+                        gitrepo.branch_names_containing(repo, f.commit))
+                       for f in gitrepo.iter_history_files(repo, branches, seen=seen, **kw)]
+            return tips, history
+        finally:
+            repo.close()
+
+    def test_versions_only_in_history_once_at_the_commit_adding_them(self):
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                tips, history = self._walk(backend=backend)
+                self.assertEqual(tips, {"a.txt", "old.txt", "f.txt"})
+                by_path = {h[0]: h for h in history}
+                self.assertEqual(sorted(by_path), ["old.txt", "secret.txt", "vendor/key.txt"])
+                self.assertEqual(len(history), 3)  # each version once, tips not again
+                _, data, commit, flag, branches = by_path["secret.txt"]
+                self.assertEqual((commit, flag), (_rev(self.repo_path, "main~1"), True))
+                self.assertIn(SAMPLE_MATCH.encode(), data)
+                self.assertEqual(branches, ["main", "feature"])
+                self.assertEqual(by_path["old.txt"][1], b"v1\n")
+                self.assertEqual(by_path["vendor/key.txt"][4], ["feature"])
+
+    def test_excluded_and_prefix_apply_to_history(self):
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                _, history = self._walk(backend=backend, excluded=lambda p: p.startswith("vendor/"))
+                self.assertNotIn("vendor/key.txt", [h[0] for h in history])
+                _, history = self._walk(backend=backend, prefix="vendor")
+                self.assertEqual([h[0] for h in history], ["vendor/key.txt"])
+
+    def test_shallow_clone_history_starts_at_the_cut(self):
+        shallow = os.path.join(self.tmp, "shallow")
+        _git(self.tmp, "clone", "-q", "--depth", "1", "--no-single-branch",
+             Path(self.repo_path).as_uri(), shallow)
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                tips, history = self._walk(path=shallow, backend=backend)
+                self.assertIn("a.txt", tips)
+                self.assertEqual(history, [])  # nothing older than the cut is in the clone
+
+    def test_oversized_blob_is_skipped_without_desyncing_the_reader(self):
+        big = _rev(self.repo_path, "main:a.txt")
+        small = _rev(self.repo_path, "main:old.txt")
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                repo = gitrepo.open_repo(self.repo_path, backend=backend)
+                try:
+                    self.assertIsNone(repo.read_blob(big, max_size=2))
+                    self.assertEqual(repo.read_blob(small), b"v2\n")
+                finally:
+                    repo.close()
+
+    def test_local_scan_reports_the_deleted_secret_at_its_commit(self):
+        os.environ.pop("N0S1_TOKEN", None)
+        scan = lambda **kw: scanner.SecretScanner(target="local_scan", scan_path=self.tmp,
+                                                  report_file=os.path.join(self.tmp, "r.json"), **kw).scan()
+        self.assertEqual(scan(git_branches=True)["findings"], {})
+        (finding,) = scan(git_history=True)["findings"].values()
+        commit = _rev(self.repo_path, "main~1")
+        self.assertEqual(finding["url"], f"{self.repo_path}@{commit[:12]}:secret.txt#L1")
+        self.assertEqual(finding["details"]["git"],
+                         {"branches": ["main", "feature"], "path": "secret.txt", "commit": commit,
+                          "blob": _rev(self.repo_path, "main~1:secret.txt"), "history": True})
+
+    def test_clone_history_links_to_the_commit_and_keeps_the_id_stable(self):
+        url = Path(self.repo_path).as_uri()
+        for backend in BACKENDS:
+            with self.subTest(backend=backend), patch.dict(os.environ, {gitrepo.BACKEND_ENV: backend}):
+                shallow = list(git_clone.iter_cloned_files(
+                    _FakePlatform(), url, "u", None, url_for=lambda r, p: f"https://web/{r}/{p}"))
+                self.assertFalse(any(t["git"].get("history") for t in shallow))
+                tickets = [t for t in git_clone.iter_cloned_files(
+                    _FakePlatform(), url, "u", None, url_for=lambda r, p: f"https://web/{r}/{p}",
+                    history=True) if t["git"].get("history")]
+                by_path = {t["git"]["path"]: t for t in tickets}
+                commit = _rev(self.repo_path, "main~1")
+                secret = by_path["secret.txt"]
+                self.assertEqual(secret["url"], f"https://web/{commit}/secret.txt")
+                self.assertEqual(secret["finding_id_url"], secret["url"])
+                self.assertEqual(sorted(by_path), ["old.txt", "secret.txt", "vendor/key.txt"])
+
+    def test_cli_needs_clone_for_platform_history(self):
+        cli = os.path.join(os.path.dirname(__file__), "..", "src", "n0s1", "n0s1.py")
+        result = subprocess.run([sys.executable, cli, "github_scan", "--git-history", "--api-key", "x"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--git-history needs --clone", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

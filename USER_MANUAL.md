@@ -196,6 +196,11 @@ n0s1 local_scan --path <path>
   finding on a branch is reported as `<repo>@<branch>:<file>#L<line>`, with every branch holding
   that version under `details.git.branches`. Uses `git` when installed, else the bundled `dulwich`
   library.
+- `--git-history` - Implies `--git-branches`, then also scans every older file version in the
+  history of those branches: a secret committed and deleted later is still in the history, and
+  still has to be rotated. Each version is scanned once and reported at the commit that added it,
+  as `<repo>@<commit>:<file>#L<line>`, with `details.git.history: true` and, under
+  `details.git.branches`, the branches whose history holds that commit. Slower on long histories.
 
 **Examples:**
 ```bash
@@ -203,6 +208,9 @@ n0s1 local_scan --path /home/user/projects --report-file local-scan.json
 
 # Also scan every branch of the git repositories under the path
 n0s1 local_scan --path /home/user/projects --git-branches
+
+# ...and every older file version in their history
+n0s1 local_scan --path /home/user/projects --git-history
 ```
 
 ### 2. Slack Scan
@@ -286,6 +294,10 @@ n0s1 github_scan --owner <org> --repo <repository> --api-key <token>
   rate limits or timeouts. Each file version is scanned once and reported at its first branch
   (the default branch first), with every branch holding it under `details.git.branches`.
   `--branch` still applies. Uses `git` when installed, else the bundled `dulwich` library.
+- `--git-history` - With `--clone`: clone the whole history instead of the latest commits, and also
+  scan every older file version of the branches. History findings link to the commit that added
+  the file version (`.../blob/<sha>/<path>#L<line>`), with `details.git.history: true` and the
+  branches whose history holds that commit. Slower to clone on long histories.
 - `--api-key <token>` - GitHub Personal Access Token or App token
 
 **Getting API Key:**
@@ -302,6 +314,9 @@ n0s1 github_scan --owner myorg --repo myrepo --branch main --api-key ghp_xxxxxxx
 
 # Scan every branch from a temporary clone instead of the API
 n0s1 github_scan --owner myorg --repo myrepo --clone --api-key ghp_xxxxxxxxxxxx
+
+# ...and every older file version in the history
+n0s1 github_scan --owner myorg --repo myrepo --clone --git-history --api-key ghp_xxxxxxxxxxxx
 
 # Scan with scope filter
 n0s1 github_scan --api-key ghp_xxxxxxxxxxxx --scope "search:org:myorg action in:name"
@@ -327,6 +342,10 @@ n0s1 gitlab_scan --server <url> --owner <group> --repo <project> --api-key <toke
   rate limits or timeouts. Each file version is scanned once and reported at its first branch
   (the default branch first), with every branch holding it under `details.git.branches`.
   `--branch` still applies. Uses `git` when installed, else the bundled `dulwich` library.
+- `--git-history` - With `--clone`: clone the whole history instead of the latest commits, and also
+  scan every older file version of the branches. History findings link to the commit that added
+  the file version (`.../blob/<sha>/<path>#L<line>`), with `details.git.history: true` and the
+  branches whose history holds that commit. Slower to clone on long histories.
 - `--api-key <token>` - GitLab Personal Access Token
 
 **Getting API Key:**

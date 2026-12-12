@@ -28,6 +28,7 @@ class GitLabController(hollow_controller.HollowController):
         self._project = config.get("project", "")
         self._branch = config.get("branch", "")
         self._clone = bool(config.get("clone", False))
+        self._git_history = bool(config.get("git_history", False))
         self._insecure = bool(config.get("insecure", False))
         return self.is_connected()
 
@@ -236,7 +237,7 @@ class GitLabController(hollow_controller.HollowController):
                     yield from git_clone.iter_cloned_files(
                         self, project.http_url_to_repo, "oauth2", self._token,
                         url_for=lambda ref, path, base=project_url: f"{base}/-/blob/{ref}/{path}",
-                        branch=self._branch, insecure=self._insecure)
+                        branch=self._branch, insecure=self._insecure, history=self._git_history)
                     continue
 
                 # Iterate through each branch
