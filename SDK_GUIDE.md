@@ -384,8 +384,8 @@ result = scanner_instance.scan()
 With `clone=True` the repository is cloned into a temporary folder and deleted after the scan; the
 token is sent in an HTTP header, never in the clone URL. A finding's `url` is the permalink of the
 commit and line (`https://github.com/myorg/myrepo/blob/<sha>/<path>#L<line>`). Its ID stays the
-same as in API mode, so findings don't change ID when you switch. `git_history` without `clone`
-raises no error but is ignored; the CLI refuses it.
+same as in API mode, so findings don't change ID when you switch. `scan()` raises `ValueError`
+for `git_history=True` without `clone=True`, before connecting anywhere.
 
 ### GitLab Scan
 
@@ -1141,7 +1141,7 @@ The `scan()` method returns a dictionary with the following structure:
 | `default_excludes`            | bool | True | `local_scan`: `False` also scans the folders skipped by default (`node_modules`, `dist`, `.git/objects`, ...) |
 | `git_branches`                | bool | False | `local_scan`: for git repositories in (or holding) `scan_path`, also scan the latest commit of every branch, read from git without checking out. Each file version is scanned once; versions identical to the working tree are skipped |
 | `clone`                       | bool | False | `github_scan` / `gitlab_scan`: clone each repository (bare, latest commit of every branch) into a temporary folder, deleted after the scan, and scan it instead of calling the API for every file. Faster, no rate limits. `branch` still applies |
-| `git_history`                 | bool | False | Also scan every older file version in the history of the branches (a secret committed and deleted later). `local_scan`: implies `git_branches`. `github_scan` / `gitlab_scan`: needs `clone=True` (makes a full clone instead of a shallow one) |
+| `git_history`                 | bool | False | Also scan every older file version in the history of the branches (a secret committed and deleted later). `local_scan`: implies `git_branches`. `github_scan` / `gitlab_scan`: needs `clone=True` (makes a full clone instead of a shallow one); without it `scan()` raises `ValueError` |
 | `run_revocations`             | bool | True | `False`: `analyze()` never sends an approved revocation; while one is approved it skips the validation step and returns `"revocation_pending"`. The MCP `analyze_report` tool uses `False` |
 
 ## Best Practices

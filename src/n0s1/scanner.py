@@ -756,6 +756,10 @@ class SecretScanner():
         return {}
 
     def scan(self):
+        if self.git_history and not self.clone and self.target in ("github_scan", "gitlab_scan"):
+            # Before any connection or report: the history is read from a clone, and silently
+            # scanning without it would miss what the caller asked for.
+            raise ValueError(f"{self.target}: git_history needs clone=True (the history is read from a clone)")
 
         mode = "community"
         n0s1_pro = None

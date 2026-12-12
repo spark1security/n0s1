@@ -469,6 +469,18 @@ class HistoryTest(unittest.TestCase):
                 self.assertEqual(secret["finding_id_url"], secret["url"])
                 self.assertEqual(sorted(by_path), ["old.txt", "secret.txt", "vendor/key.txt"])
 
+    def test_sdk_needs_clone_for_platform_history(self):
+        for target in ("github_scan", "gitlab_scan"):
+            with self.subTest(target=target):
+                s = scanner.SecretScanner(target=target, api_key="x", git_history=True,
+                                          report_file=os.path.join(self.tmp, "r.json"))
+                with patch.object(s, "_set_controller_config") as configure:
+                    with self.assertRaisesRegex(ValueError, "git_history needs clone=True"):
+                        s.scan()
+                    configure.assert_not_called()  # refused before connecting anywhere
+                s.set(clone=True)  # set in any order: checked when the scan starts
+                self.assertTrue(s.clone and s.git_history)
+
     def test_cli_needs_clone_for_platform_history(self):
         cli = os.path.join(os.path.dirname(__file__), "..", "src", "n0s1", "n0s1.py")
         result = subprocess.run([sys.executable, cli, "github_scan", "--git-history", "--api-key", "x"],
