@@ -149,6 +149,21 @@ def bytes_to_text(data):
     return None
 
 
+def file_bytes_to_text(data):
+    """A file's content as text: UTF-8 (with or without a BOM), else any active charset that reads
+    it, such as UTF-16 with or without a BOM. None for binary content."""
+    try:
+        text = data.decode("utf-8-sig")
+        if "\x00" not in text:
+            return text
+    except UnicodeDecodeError:
+        text = None
+    found = bytes_to_text(data)
+    if found is not None:
+        return found[1]
+    return text  # UTF-8 with NULs that no charset reads better: scanned as it is
+
+
 def find_encoded(text):
     """(chain, span, decoded_text) for every encoded blob any active decoder finds in text."""
     for decoder in _decoders:

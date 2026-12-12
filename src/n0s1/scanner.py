@@ -170,7 +170,8 @@ class SecretScanner():
                  wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
                  revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
                  cancel=cancel_default_value, run_revocations=run_revocations_default_value,
-                 max_items=None, exclude=None, default_excludes=True):
+                 max_items=None, exclude=None, default_excludes=True, git_branches=False,
+                 clone=False):
         global n0s1_version
         self.logging_function = log_message
 
@@ -211,6 +212,8 @@ class SecretScanner():
         self.max_items = None
         self.exclude = []
         self.default_excludes = True
+        self.git_branches = False
+        self.clone = False
         # A threading.Event a caller (the MCP server) sets to stop a running scan.
         self.stop_event = None
         self.allow_secret_upload = False
@@ -239,7 +242,7 @@ class SecretScanner():
 
         self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
                  run_revocations=run_revocations, max_items=max_items, exclude=exclude,
-                 default_excludes=default_excludes)
+                 default_excludes=default_excludes, git_branches=git_branches, clone=clone)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
@@ -247,7 +250,8 @@ class SecretScanner():
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
             n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
-            cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None):
+            cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None,
+            git_branches=None, clone=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -333,6 +337,10 @@ class SecretScanner():
             self.exclude = list(exclude)          # local_scan: extra folder/file names to skip
         if default_excludes is not None:
             self.default_excludes = bool(default_excludes)
+        if git_branches is not None:
+            self.git_branches = bool(git_branches)  # local_scan: also scan every branch of git repos
+        if clone is not None:
+            self.clone = bool(clone)  # github/gitlab: scan a temporary clone instead of the API
         if run_revocations is not None:
             # False (MCP): analyze() never sends an approved revocation, so it doesn't run
             # the client step while one is approved; the user runs `n0s1 analyze` instead.
@@ -377,6 +385,7 @@ class SecretScanner():
             controller_config["scan_path"] = self.scan_path
             controller_config["exclude"] = list(self.exclude or [])
             controller_config["default_excludes"] = self.default_excludes
+            controller_config["git_branches"] = self.git_branches
 
         elif self.target.lower() == "linear_scan" or self.target.lower() == "linear":
             TOKEN = os.getenv("LINEAR_TOKEN")
@@ -427,6 +436,7 @@ class SecretScanner():
             controller_config["repo"] = REPO
             controller_config["branch"] = BRANCH
             controller_config["token"] = TOKEN
+            controller_config["clone"] = self.clone
 
         elif self.target.lower() == "gitlab_scan" or self.target.lower() == "gitlab":
             URL = os.getenv("GITLAB_URL", "https://gitlab.com")
@@ -449,6 +459,7 @@ class SecretScanner():
             controller_config["project"] = PROJECT
             controller_config["branch"] = BRANCH
             controller_config["token"] = TOKEN
+            controller_config["clone"] = self.clone
 
         elif self.target.lower() == "wrike_scan" or self.target.lower() == "wrike":
             TOKEN = os.getenv("WRIKE_TOKEN")
@@ -619,7 +630,10 @@ class SecretScanner():
         self.log_message(f"\nLeak source: {leak_url}")
 
         self.log_message("\n\n")
-        finding_id = f"{url}_{sanitized_secret}"
+        # A ticket may name a steadier URL for the ID: a clone's permalink changes with every
+        # commit, its branch URL does not.
+        id_url = scan_text_result.get("ticket_data", {}).get("finding_id_url") or url
+        finding_id = f"{id_url}_{sanitized_secret}"
         if encoding:  # several secrets of one encoded blob share its sanitized text
             finding_id += f"_{scan_text_result.get('secret', '')}"
         finding_id = _sha1_hash(finding_id)
@@ -629,6 +643,11 @@ class SecretScanner():
                        }
         if encoding:
             new_finding["details"]["encoding"] = encoding
+        git = scan_text_result.get("ticket_data", {}).get("git")
+        if git:  # the branches holding this file version, as read from git
+            new_finding["details"]["git"] = {"branches": git.get("branches", []),
+                                             "path": git.get("path", ""), "commit": git.get("commit", ""),
+                                             "blob": git.get("blob", "")}
 
         if url_with_line_number:
             new_finding["url"] = leak_url

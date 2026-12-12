@@ -6,6 +6,11 @@ try:
 except Exception:
     import n0s1.controllers.hollow_controller as hollow_controller
 
+try:
+    from . import git_clone as git_clone
+except Exception:
+    import n0s1.controllers.git_clone as git_clone
+
 
 class GitHubController(hollow_controller.HollowController):
     def __init__(self):
@@ -17,9 +22,12 @@ class GitHubController(hollow_controller.HollowController):
         from github import Github
         TOKEN = config.get("token", "")
         self._client = Github(TOKEN)
+        self._token = TOKEN
         self._owner = config.get("owner", "")
         self._repo = config.get("repo", "")
         self._branch = config.get("branch", "")
+        self._clone = bool(config.get("clone", False))
+        self._insecure = bool(config.get("insecure", False))
         return self.is_connected()
 
     def get_name(self):
@@ -214,6 +222,13 @@ class GitHubController(hollow_controller.HollowController):
                 repo_html_url = repo.html_url
                 message = f"Searching in repository: {repo_html_url}"
                 self.log_message(message, logging.INFO)
+
+                if self._clone:
+                    yield from git_clone.iter_cloned_files(
+                        self, repo.clone_url, "x-access-token", self._token,
+                        url_for=lambda ref, path, base=repo_html_url: f"{base}/blob/{ref}/{path}",
+                        branch=self._branch, insecure=self._insecure)
+                    continue
 
                 # Iterate through each branch
                 for branch in self._get_branches(repo_gid):

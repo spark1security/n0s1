@@ -188,10 +188,21 @@ n0s1 local_scan --path <path>
 
 **Options:**
 - `--path <path>` - Path to file or directory to scan
+- `--exclude <name>` - File or folder name to skip (repeatable), on top of the default excludes
+- `--no-default-excludes` - Also scan the folders skipped by default (`node_modules`, `dist`, `.git/objects`, ...)
+- `--git-branches` - For git repositories in (or holding) the path, also scan the latest commit of
+  every branch, local and remote-tracking. Files are read from git without checking anything out;
+  each file version is scanned once, and versions identical to the working tree are skipped. A
+  finding on a branch is reported as `<repo>@<branch>:<file>#L<line>`, with every branch holding
+  that version under `details.git.branches`. Uses `git` when installed, else the bundled `dulwich`
+  library.
 
-**Example:**
+**Examples:**
 ```bash
 n0s1 local_scan --path /home/user/projects --report-file local-scan.json
+
+# Also scan every branch of the git repositories under the path
+n0s1 local_scan --path /home/user/projects --git-branches
 ```
 
 ### 2. Slack Scan
@@ -268,6 +279,13 @@ n0s1 github_scan --owner <org> --repo <repository> --api-key <token>
 - `--owner <org>` - GitHub organization or user name (not case-sensitive)
 - `--repo <repository>` - Repository name without .git extension (not case-sensitive)
 - `--branch <branch>` - Specific branch to scan (optional; scans all branches if omitted)
+- `--clone` - Clone each repository with the API key and scan the clone instead of fetching every
+  file through the API (opt-in). The clone is bare and shallow (latest commit of every branch),
+  lives in a temporary folder deleted after each repository, and receives the token in an HTTP
+  header only, never in the URL or on disk. Much faster for repos with many branches, with no API
+  rate limits or timeouts. Each file version is scanned once and reported at its first branch
+  (the default branch first), with every branch holding it under `details.git.branches`.
+  `--branch` still applies. Uses `git` when installed, else the bundled `dulwich` library.
 - `--api-key <token>` - GitHub Personal Access Token or App token
 
 **Getting API Key:**
@@ -281,6 +299,9 @@ n0s1 github_scan --owner myorg --repo myrepo --api-key ghp_xxxxxxxxxxxx
 
 # Scan specific branch
 n0s1 github_scan --owner myorg --repo myrepo --branch main --api-key ghp_xxxxxxxxxxxx
+
+# Scan every branch from a temporary clone instead of the API
+n0s1 github_scan --owner myorg --repo myrepo --clone --api-key ghp_xxxxxxxxxxxx
 
 # Scan with scope filter
 n0s1 github_scan --api-key ghp_xxxxxxxxxxxx --scope "search:org:myorg action in:name"
@@ -299,6 +320,13 @@ n0s1 gitlab_scan --server <url> --owner <group> --repo <project> --api-key <toke
 - `--owner <group>` - GitLab group name (optional; scans all accessible projects if omitted)
 - `--repo <project>` - Project ID or path with namespace (optional)
 - `--branch <branch>` - Specific branch to scan (optional; scans all branches if omitted)
+- `--clone` - Clone each repository with the API key and scan the clone instead of fetching every
+  file through the API (opt-in). The clone is bare and shallow (latest commit of every branch),
+  lives in a temporary folder deleted after each repository, and receives the token in an HTTP
+  header only, never in the URL or on disk. Much faster for repos with many branches, with no API
+  rate limits or timeouts. Each file version is scanned once and reported at its first branch
+  (the default branch first), with every branch holding it under `details.git.branches`.
+  `--branch` still applies. Uses `git` when installed, else the bundled `dulwich` library.
 - `--api-key <token>` - GitLab Personal Access Token
 
 **Getting API Key:**
@@ -315,6 +343,9 @@ n0s1 gitlab_scan --server https://gitlab.mycompany.com --owner mygroup --api-key
 
 # Scan all accessible projects
 n0s1 gitlab_scan --api-key glpat-xxxxxxxxxxxx
+
+# Scan every branch from a temporary clone instead of the API
+n0s1 gitlab_scan --owner mygroup --repo myproject --clone --api-key glpat-xxxxxxxxxxxx
 ```
 
 ### 7. Wrike Scan
