@@ -9,15 +9,30 @@ try:
 except Exception:
     import n0s1.controllers.hollow_controller as hollow_controller
 
+try:
+    import decoders
+except Exception:
+    import n0s1.decoders as decoders
+
 
 def read_file(path: str) -> str | None:
+    """The file's text: UTF-8 (with or without a BOM), else any charset the decoders know, such as
+    UTF-16 with or without a BOM. None for binary or unreadable files."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
-    except UnicodeDecodeError:
-        return None  # binary or non-text file
+        with open(path, "rb") as f:
+            data = f.read()
     except Exception:
         return None
+    try:
+        text = data.decode("utf-8-sig")
+        if "\x00" not in text:
+            return text
+    except UnicodeDecodeError:
+        text = None
+    found = decoders.bytes_to_text(data)
+    if found is not None:
+        return found[1]
+    return text  # UTF-8 with NULs that no charset reads better: scanned as before
 
 
 def iter_files_from_fs_map(fs_map: Dict[str, Any], log_message=None) -> Iterator[Tuple[str, str]]:

@@ -2,11 +2,12 @@ import base64
 import binascii
 import re
 
-from . import Decoder, _bytes_to_text
+from . import Decoder
 
 
 class Base64Decoder(Decoder):
-    """Standard (+/) and URL-safe (-_) base64, with or without padding."""
+    """Standard (+/) and URL-safe (-_) base64, with or without padding. Decodes to bytes, which
+    the charsets (UTF-8, UTF-16) turn into text."""
 
     name = "base64"
     # Two alphabets, matched separately, so a blob next to a '-' (as in `key-<blob>`) still starts
@@ -20,12 +21,12 @@ class Base64Decoder(Decoder):
         padded = body + "=" * (-len(body) % 4)
         try:
             if "-" in padded or "_" in padded:
-                data = base64.urlsafe_b64decode(padded)
-            else:
-                data = base64.b64decode(padded, validate=True)
+                return base64.urlsafe_b64decode(padded)
+            return base64.b64decode(padded, validate=True)
         except (binascii.Error, ValueError):
             return None
-        return _bytes_to_text(data)
 
-    def encode(self, text):
-        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+    def encode(self, value):
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        return base64.b64encode(value).decode("ascii")

@@ -1349,35 +1349,39 @@ def _replace_spans(text, matches, replacement_for):
 _CONTEXT_CHUNK = 20
 
 
-def _find_all_secret_matches(regex_config, text, depth=decoders.MAX_DECODE_DEPTH):
+def _find_all_secret_matches(regex_config, text, depth=decoders.MAX_DECODE_DEPTH, cache=None):
     """The secrets in text (see _find_secret_matches) plus those hidden in encoded blobs of text.
 
     Each match carries "secret" (the matched text, decoded) and "encoding" (the decoders that
     revealed it, outermost first; empty for a plain-text secret). For an encoded secret, "span"
     and "token" are the span of the outermost encoded blob in text, and "decoded_context" is the
     redacted text around the secret in the layer where it was found.
+
+    cache maps (decoded text, depth) to its matches, so a blob repeated throughout a text is
+    scanned once.
     """
     if _text_matches_any_regex(text, regex_config.get("allowlist", {}).get("regexes", [])):
         return []
     matches = [dict(m, secret=text[m["span"][0]:m["span"][1]], encoding=[])
                for m in _find_secret_matches(regex_config, text)]
     if depth > 0:
-        matches += _find_encoded_matches(regex_config, text, depth)
+        matches += _find_encoded_matches(regex_config, text, depth, {} if cache is None else cache)
     return sorted(matches, key=lambda m: m["span"])
 
 
-def _find_encoded_matches(regex_config, text, depth):
+def _find_encoded_matches(regex_config, text, depth, cache):
     results = []
-    for decoder, span, decoded in decoders.find_encoded(text):
-        inner = _find_all_secret_matches(regex_config, decoded, depth - 1)
-        if not inner:
-            continue
-        plain = [m for m in inner if not m["encoding"]]
-        redacted, redacted_spans = _replace_spans(decoded, plain, lambda m: "<REDACTED>")
-        for m, (b, e) in zip(plain, redacted_spans):
-            m["decoded_context"] = redacted[max(b - _CONTEXT_CHUNK, 0):e + _CONTEXT_CHUNK]
-        for m in inner:
-            results.append(dict(m, span=span, token=span, encoding=[decoder.name] + m["encoding"]))
+    for chain, span, decoded in decoders.find_encoded(text):
+        key = (decoded, depth)
+        if key not in cache:
+            inner = _find_all_secret_matches(regex_config, decoded, depth - 1, cache)
+            plain = [m for m in inner if not m["encoding"]]
+            redacted, redacted_spans = _replace_spans(decoded, plain, lambda m: "<REDACTED>")
+            for m, (b, e) in zip(plain, redacted_spans):
+                m["decoded_context"] = redacted[max(b - _CONTEXT_CHUNK, 0):e + _CONTEXT_CHUNK]
+            cache[key] = inner
+        for m in cache[key]:
+            results.append(dict(m, span=span, token=span, encoding=chain + m["encoding"]))
     return results
 
 
