@@ -64,6 +64,9 @@ def _dispatch_scan(target: str, scanner_kwargs: dict, ctx: ToolContext):
     Returns:
         (report_json, sensitive_json, raw_chars_scanned) tuple.
     """
+    if scanner_kwargs.get("git_history") and not scanner_kwargs.get("clone") \
+            and target in ("github_scan", "gitlab_scan"):
+        raise ValueError("git_history needs clone=true: the history is read from a clone")
     s = _scanner.SecretScanner(target=target, **scanner_kwargs)
     s.stop_event = getattr(ctx, "stop_event", None)
     report_json = s.scan()
@@ -128,9 +131,22 @@ def _build_findings(report_json: dict, sensitive_json: Optional[dict]) -> List[F
                 leak_reason=verdict.get("leak_reason"),
                 rule_result=verdict.get("rule_result"),
                 analysis=_verdict_analysis((f.get("ai_report") or {}).get("analysis")),
+                branches=finding_branches(f),
+                history=finding_history(f),
             )
         )
     return results
+
+
+def finding_branches(finding: dict) -> Optional[List[str]]:
+    """The git branches a report finding was found on (details.git.branches), else None."""
+    branches = ((finding.get("details") or {}).get("git") or {}).get("branches")
+    return [str(b) for b in branches] if branches else None
+
+
+def finding_history(finding: dict) -> Optional[bool]:
+    """True for a report finding only in the git history (details.git.history), else None."""
+    return True if ((finding.get("details") or {}).get("git") or {}).get("history") else None
 
 
 def _verdict_analysis(analysis) -> Optional[dict]:
@@ -645,6 +661,8 @@ def scan_github(
     since: Optional[str] = None,
     *,
     branch: Optional[str] = None,
+    clone: bool = False,
+    git_history: bool = False,
     scope: Optional[str] = None,
     api_key: Optional[str] = None,
     report_format: str = "n0s1",
@@ -662,6 +680,13 @@ def scan_github(
         repo: "owner/repo" or just "owner" to scan all repos for that owner.
         branch: specific branch to scan (optional).
         scope: raw search query e.g. "search:org:myorg" (optional).
+        clone: scan a temporary clone instead of the API (optional, default False): bare,
+            latest commit of every branch, deleted after each repository. Much faster for
+            repos with many branches and free of API rate limits; each file version is
+            scanned once, and its findings list the branches holding it.
+        git_history: with clone, clone the whole history and also scan every older file
+            version of the branches (a secret committed and deleted later); such findings
+            have history=True and link to the commit that added the file version.
 
     Credentials are read from the GITHUB_TOKEN env var, or may be passed
     directly via api_key for backwards compatibility.
@@ -680,6 +705,10 @@ def scan_github(
     }
     if branch:
         kwargs["branch"] = branch
+    if clone:
+        kwargs["clone"] = True
+    if git_history:
+        kwargs["git_history"] = True
     if scope:
         kwargs["scope"] = scope
     if api_key:
@@ -706,6 +735,8 @@ def scan_gitlab(
     *,
     server: Optional[str] = None,
     branch: Optional[str] = None,
+    clone: bool = False,
+    git_history: bool = False,
     scope: Optional[str] = None,
     api_key: Optional[str] = None,
     report_format: str = "n0s1",
@@ -723,6 +754,13 @@ def scan_gitlab(
         repo: "group/project" or just "group" to scan all projects.
         server: GitLab server URL (default: https://gitlab.com).
         branch: specific branch to scan (optional).
+        clone: scan a temporary clone instead of the API (optional, default False): bare,
+            latest commit of every branch, deleted after each repository. Much faster for
+            repos with many branches and free of API rate limits; each file version is
+            scanned once, and its findings list the branches holding it.
+        git_history: with clone, clone the whole history and also scan every older file
+            version of the branches (a secret committed and deleted later); such findings
+            have history=True and link to the commit that added the file version.
 
     Credentials are read from GITLAB_TOKEN env var;
     server defaults to GITLAB_URL or https://gitlab.com.
@@ -744,6 +782,10 @@ def scan_gitlab(
         kwargs["server"] = server
     if branch:
         kwargs["branch"] = branch
+    if clone:
+        kwargs["clone"] = True
+    if git_history:
+        kwargs["git_history"] = True
     if scope:
         kwargs["scope"] = scope
     if api_key:

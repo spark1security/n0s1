@@ -31,6 +31,11 @@ try:
 except:
     import n0s1.reporting.report_gitlab as report_gitlab
 
+try:
+    import decoders
+except:
+    import n0s1.decoders as decoders
+
 global n0s1_version, DEBUG
 
 try:
@@ -165,7 +170,8 @@ class SecretScanner():
                  wait=wait_default_value, allow_secret_upload=allow_secret_upload_default_value,
                  revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
                  cancel=cancel_default_value, run_revocations=run_revocations_default_value,
-                 max_items=None, exclude=None, default_excludes=True):
+                 max_items=None, exclude=None, default_excludes=True, git_branches=False,
+                 clone=False, git_history=False):
         global n0s1_version
         self.logging_function = log_message
 
@@ -206,6 +212,9 @@ class SecretScanner():
         self.max_items = None
         self.exclude = []
         self.default_excludes = True
+        self.git_branches = False
+        self.clone = False
+        self.git_history = False
         # A threading.Event a caller (the MCP server) sets to stop a running scan.
         self.stop_event = None
         self.allow_secret_upload = False
@@ -234,7 +243,8 @@ class SecretScanner():
 
         self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
                  run_revocations=run_revocations, max_items=max_items, exclude=exclude,
-                 default_excludes=default_excludes)
+                 default_excludes=default_excludes, git_branches=git_branches, clone=clone,
+                 git_history=git_history)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
@@ -242,7 +252,8 @@ class SecretScanner():
             contact_help=None, label=None, timeout=None, limit=None, insecure=None, map=None, map_file=None, scope=None,
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
             n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
-            cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None):
+            cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None,
+            git_branches=None, clone=None, git_history=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -328,6 +339,12 @@ class SecretScanner():
             self.exclude = list(exclude)          # local_scan: extra folder/file names to skip
         if default_excludes is not None:
             self.default_excludes = bool(default_excludes)
+        if git_branches is not None:
+            self.git_branches = bool(git_branches)  # local_scan: also scan every branch of git repos
+        if clone is not None:
+            self.clone = bool(clone)  # github/gitlab: scan a temporary clone instead of the API
+        if git_history is not None:
+            self.git_history = bool(git_history)  # also scan every older file version in git
         if run_revocations is not None:
             # False (MCP): analyze() never sends an approved revocation, so it doesn't run
             # the client step while one is approved; the user runs `n0s1 analyze` instead.
@@ -372,6 +389,8 @@ class SecretScanner():
             controller_config["scan_path"] = self.scan_path
             controller_config["exclude"] = list(self.exclude or [])
             controller_config["default_excludes"] = self.default_excludes
+            controller_config["git_branches"] = self.git_branches
+            controller_config["git_history"] = self.git_history
 
         elif self.target.lower() == "linear_scan" or self.target.lower() == "linear":
             TOKEN = os.getenv("LINEAR_TOKEN")
@@ -422,6 +441,8 @@ class SecretScanner():
             controller_config["repo"] = REPO
             controller_config["branch"] = BRANCH
             controller_config["token"] = TOKEN
+            controller_config["clone"] = self.clone
+            controller_config["git_history"] = self.git_history
 
         elif self.target.lower() == "gitlab_scan" or self.target.lower() == "gitlab":
             URL = os.getenv("GITLAB_URL", "https://gitlab.com")
@@ -444,6 +465,8 @@ class SecretScanner():
             controller_config["project"] = PROJECT
             controller_config["branch"] = BRANCH
             controller_config["token"] = TOKEN
+            controller_config["clone"] = self.clone
+            controller_config["git_history"] = self.git_history
 
         elif self.target.lower() == "wrike_scan" or self.target.lower() == "wrike":
             TOKEN = os.getenv("WRIKE_TOKEN")
@@ -585,10 +608,13 @@ class SecretScanner():
         show_matched_secret_on_logs = scan_text_result.get("scan_arguments", {}).get("show_matched_secret_on_logs",
                                                                                      False)
         line_number = scan_text_result.get("line_number", -1)
+        encoding = scan_text_result.get("encoding") or []
 
         finding_info = "Platform:[{platform}] Field:[{field}] ID:[{regex_config_id}] Description:[{regex_config_description}] Regex: {regex}\n############## Sanitized Secret Leak ##############\n {leak}\n############## Sanitized Secret Leak ##############"
         finding_info = finding_info.format(regex_config_id=regex_id, regex_config_description=regex_description,
                                            regex=regex, platform=platform, field=field, leak=sanitized_secret)
+        if encoding:
+            finding_info = f"Encoding:[{' > '.join(encoding)}] " + finding_info
 
         self.log_message("\nPotential secret leak regex match!")
         self.log_message(finding_info)
@@ -611,12 +637,39 @@ class SecretScanner():
         self.log_message(f"\nLeak source: {leak_url}")
 
         self.log_message("\n\n")
-        finding_id = f"{url}_{sanitized_secret}"
+        # A ticket may name a steadier URL for the ID: a clone's permalink changes with every
+        # commit, its branch URL does not.
+        id_url = scan_text_result.get("ticket_data", {}).get("finding_id_url") or url
+        finding_id = f"{id_url}_{sanitized_secret}"
+        if encoding:  # several secrets of one encoded blob share its sanitized text
+            finding_id += f"_{scan_text_result.get('secret', '')}"
         finding_id = _sha1_hash(finding_id)
         new_finding = {"id": finding_id, "url": url, "secret": reported_secret, "mocked_secret": mocked_secret,
                        "details": {"matched_regex_config": scan_text_result["matched_regex_config"],
                                    "platform": platform, "ticket_field": field}
                        }
+        if encoding:
+            new_finding["details"]["encoding"] = encoding
+        ticket_data = scan_text_result.get("ticket_data", {})
+        git = ticket_data.get("git")
+        if git:  # where git holds this file version
+            branches = git.get("branches")
+            lookup = ticket_data.get("git_branches_lookup")
+            if branches is None and callable(lookup):
+                # A history version: the branches whose history holds its commit, looked up only
+                # for findings (once per file version: the ticket keeps the answer).
+                try:
+                    branches = lookup()
+                except Exception as e:
+                    self.log_message(f"Unable to list the branches holding {git.get('commit', '')}: {e}",
+                                     logging.WARNING)
+                    branches = []
+                git["branches"] = branches
+            new_finding["details"]["git"] = {"branches": branches or [],
+                                             "path": git.get("path", ""), "commit": git.get("commit", ""),
+                                             "blob": git.get("blob", "")}
+            if git.get("history"):
+                new_finding["details"]["git"]["history"] = True
 
         if url_with_line_number:
             new_finding["url"] = leak_url
@@ -703,6 +756,10 @@ class SecretScanner():
         return {}
 
     def scan(self):
+        if self.git_history and not self.clone and self.target in ("github_scan", "gitlab_scan"):
+            # Before any connection or report: the history is read from a clone, and silently
+            # scanning without it would miss what the caller asked for.
+            raise ValueError(f"{self.target}: git_history needs clone=True (the history is read from a clone)")
 
         mode = "community"
         n0s1_pro = None
@@ -1319,6 +1376,9 @@ def _replace_spans(text, matches, replacement_for):
     parts, new_spans, pos, out_len = [], [], 0, 0
     for match in matches:
         begin, end = match["span"]
+        if new_spans and end <= pos:  # inside the previous match (several secrets in one blob)
+            new_spans.append(new_spans[-1])
+            continue
         begin, end = max(begin, pos), max(end, pos)  # whole matches of separate secrets may touch
         parts.append(text[pos:begin])
         out_len += begin - pos
@@ -1331,24 +1391,71 @@ def _replace_spans(text, matches, replacement_for):
     return "".join(parts), new_spans
 
 
+_CONTEXT_CHUNK = 20
+
+
+def _find_all_secret_matches(regex_config, text, depth=decoders.MAX_DECODE_DEPTH, cache=None):
+    """The secrets in text (see _find_secret_matches) plus those hidden in encoded blobs of text.
+
+    Each match carries "secret" (the matched text, decoded) and "encoding" (the decoders that
+    revealed it, outermost first; empty for a plain-text secret). For an encoded secret, "span"
+    and "token" are the span of the outermost encoded blob in text, and "decoded_context" is the
+    redacted text around the secret in the layer where it was found.
+
+    cache maps (decoded text, depth) to its matches, so a blob repeated throughout a text is
+    scanned once.
+    """
+    if _text_matches_any_regex(text, regex_config.get("allowlist", {}).get("regexes", [])):
+        return []
+    matches = [dict(m, secret=text[m["span"][0]:m["span"][1]], encoding=[])
+               for m in _find_secret_matches(regex_config, text)]
+    if depth > 0:
+        matches += _find_encoded_matches(regex_config, text, depth, {} if cache is None else cache)
+    return sorted(matches, key=lambda m: m["span"])
+
+
+def _find_encoded_matches(regex_config, text, depth, cache):
+    results = []
+    for chain, span, decoded in decoders.find_encoded(text):
+        key = (decoded, depth)
+        if key not in cache:
+            inner = _find_all_secret_matches(regex_config, decoded, depth - 1, cache)
+            plain = [m for m in inner if not m["encoding"]]
+            redacted, redacted_spans = _replace_spans(decoded, plain, lambda m: "<REDACTED>")
+            for m, (b, e) in zip(plain, redacted_spans):
+                m["decoded_context"] = redacted[max(b - _CONTEXT_CHUNK, 0):e + _CONTEXT_CHUNK]
+            cache[key] = inner
+        for m in cache[key]:
+            results.append(dict(m, span=span, token=span, encoding=chain + m["encoding"]))
+    return results
+
+
+def _mocked_replacement(match):
+    example = match["rule"].get("example", "<REDACTED>")
+    return decoders.encode_chain(example, match["encoding"]) if match["encoding"] else example
+
+
 def match_all_regex(regex_config, text):
     """Every leaked secret in text, ordered by position, one dict per distinct secret value.
+
+    Secrets hidden in encoded blobs (base64, possibly several times over) are found too: their
+    "secret" is the decoded value, "encoding" lists the decoders that revealed it (outermost
+    first), and their position in text is that of the encoded blob.
 
     The masked (mocked_secret) and redacted (sanitized_secret) texts of each finding hide every
     secret found in the text, not only the finding's own, so no other secret leaks through them.
     """
-    matches = _find_secret_matches(regex_config, text)
+    matches = _find_all_secret_matches(regex_config, text)
     if not matches:
         return []
 
-    mocked_all, mocked_spans = _replace_spans(
-        text, matches, lambda m: m["rule"].get("example", "<REDACTED>"))
+    mocked_all, mocked_spans = _replace_spans(text, matches, _mocked_replacement)
     redacted_all, redacted_spans = _replace_spans(text, matches, lambda m: "<REDACTED>")
 
     results, seen = [], set()
     for match, mocked_span, redacted_span in zip(matches, mocked_spans, redacted_spans):
         begin, end = match["span"]
-        secret = text[begin:end]
+        secret = match["secret"]
         if secret in seen:
             continue
         seen.add(secret)
@@ -1356,13 +1463,19 @@ def match_all_regex(regex_config, text):
         if len(mocked_text) > 10000 or secret.lower() in mocked_text.lower():
             chunk = 2000
             mocked_text = mocked_all[max(mocked_span[0] - chunk, 0):mocked_span[1] + chunk]
-        chunk = 20
+        chunk = _CONTEXT_CHUNK
         sanitized_text = redacted_all[max(redacted_span[0] - chunk, 0):redacted_span[1] + chunk]
         snippet_text = text[max(begin - chunk, 0):end + chunk]
+        encoding = match["encoding"]
+        if encoding:
+            chain = " > ".join(encoding)
+            sanitized_text += f"\n[decoded {chain}: {match['decoded_context']}]"
+            snippet_text += f"\n[decoded {chain}: {secret}]"
         line_number = len(text[:begin].split("\n"))
         results.append({"matched_regex_config": match["rule"], "secret": secret,
                         "sanitized_secret": sanitized_text, "mocked_secret": mocked_text,
-                        "snippet_text": snippet_text, "line_number": line_number})
+                        "snippet_text": snippet_text, "line_number": line_number,
+                        "encoding": encoding})
     return results
 
 

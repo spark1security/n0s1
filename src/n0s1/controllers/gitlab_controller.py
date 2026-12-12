@@ -6,6 +6,11 @@ try:
 except Exception:
     import n0s1.controllers.hollow_controller as hollow_controller
 
+try:
+    from . import git_clone as git_clone
+except Exception:
+    import n0s1.controllers.git_clone as git_clone
+
 
 class GitLabController(hollow_controller.HollowController):
     def __init__(self):
@@ -18,9 +23,13 @@ class GitLabController(hollow_controller.HollowController):
         TOKEN = config.get("token", "")
         URL = config.get("url", "https://gitlab.com")
         self._client = gitlab.Gitlab(URL, private_token=TOKEN)
+        self._token = TOKEN
         self._group = config.get("group", "")
         self._project = config.get("project", "")
         self._branch = config.get("branch", "")
+        self._clone = bool(config.get("clone", False))
+        self._git_history = bool(config.get("git_history", False))
+        self._insecure = bool(config.get("insecure", False))
         return self.is_connected()
 
     def get_name(self):
@@ -223,6 +232,13 @@ class GitLabController(hollow_controller.HollowController):
                 
                 message = f"Searching in project: {project_name}"
                 self.log_message(message, logging.INFO)
+
+                if self._clone:
+                    yield from git_clone.iter_cloned_files(
+                        self, project.http_url_to_repo, "oauth2", self._token,
+                        url_for=lambda ref, path, base=project_url: f"{base}/-/blob/{ref}/{path}",
+                        branch=self._branch, insecure=self._insecure, history=self._git_history)
+                    continue
 
                 # Iterate through each branch
                 for branch in self._get_branches(project_id):

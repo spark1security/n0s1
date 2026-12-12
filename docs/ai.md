@@ -672,8 +672,8 @@ Tools read credentials from environment variables by default. Passing `api_key` 
 |---|---|
 | `scan_jira` | `project_key` (filter by project), `since`, `scope` (raw JQL, e.g. `jql:project=SEC AND status=Open`) |
 | `scan_confluence` | `space_key` (filter by space), `since`, `scope` (raw CQL, e.g. `cql:space=SEC and type=page`) |
-| `scan_github` | `branch`, `scope` (GitHub search syntax, e.g. `search:org:myorg`) |
-| `scan_gitlab` | `server` (default: `https://gitlab.com`), `branch`, `scope` |
+| `scan_github` | `branch`, `scope` (GitHub search syntax, e.g. `search:org:myorg`), `clone` (scan a temporary clone of every branch instead of the API; not accepted over HTTP), `git_history` (with `clone`: also every older file version in the history) |
+| `scan_gitlab` | `server` (default: `https://gitlab.com`), `branch`, `scope`, `clone`, `git_history` (as for `scan_github`) |
 | `scan_slack` | `workspace_url` (traceability only), `channel` (filter by channel name), `since` |
 | `scan_asana` | `workspace_url` (traceability only), `project` (filter), `since`, `scope` |
 | `scan_wrike` | `workspace_url` (traceability only), `since`, `scope` |

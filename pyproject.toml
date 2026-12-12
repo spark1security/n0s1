@@ -43,6 +43,7 @@ dependencies = [
     "langchain-text-splitters",
     "pydantic>=2",
     "tiktoken>=0.7",
+    "dulwich",  # reads git repos for local_scan --git-branches and --clone when git is not installed
 ]
 
 [project.optional-dependencies]
