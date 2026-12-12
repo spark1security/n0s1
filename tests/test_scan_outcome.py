@@ -1,4 +1,4 @@
-"""scan(): no n0s1 call without a key, mode/upload outcome, max_items, local excludes,
+"""scan(): only a usage call without a key, mode/upload outcome, max_items, local excludes,
 stopping a running scan, and who sends an approved revocation."""
 import os
 import sys
@@ -32,16 +32,36 @@ def _scanned_files(report):
     return sorted({os.path.basename(f.get("url", "")).split("#")[0] for f in (report.get("findings") or {}).values()})
 
 
-class NoKeyNoCallTest(unittest.TestCase):
-    def test_without_a_key_nothing_contacts_n0s1(self):
+class NoKeyTest(unittest.TestCase):
+    def _scan_without_key(self, post, **kw):
         with TemporaryDirectory() as d, patch.dict(os.environ, {}, clear=False):
             os.environ.pop("N0S1_TOKEN", None)
             _tree(Path(d), {"a.txt": f"token = {SAMPLE_MATCH}\n"})
-            with patch.object(scanner.spark1, "Spark1", side_effect=AssertionError("contacted n0s1")):
-                s = _local(d)
+            with patch.object(scanner.spark1.Spark1, "_post_request", post):
+                s = _local(d, **kw)
                 report = s.scan()
         self.assertEqual((s.mode, s.uploaded, s.connection_warning), ("community", False, None))
         self.assertEqual(len(report["findings"]), 1)
+
+    def test_without_a_key_only_usage_is_sent(self):
+        # Even a 200 with a token doesn't turn a scan without a key into professional mode.
+        for response in (MagicMock(status_code=401),
+                         MagicMock(status_code=200, json=lambda: {"token": "x"})):
+            post = MagicMock(return_value=response)
+            self._scan_without_key(post)
+            post.assert_called_once()
+            self.assertTrue(post.call_args.args[0].endswith("/api/v1/auth"))
+            self.assertEqual(post.call_args.kwargs, {
+                "json": {"scan_target": "local_scan", "report_format": "n0s1"},
+                "timeout": scanner.USAGE_TIMEOUT})
+
+    def test_unreachable_backend_does_not_fail_the_scan(self):
+        self._scan_without_key(MagicMock(side_effect=ConnectionError("offline")))
+
+    def test_private_sends_nothing(self):
+        post = MagicMock()
+        self._scan_without_key(post, private=True)
+        post.assert_not_called()
 
     def test_rejected_key_warns_and_keeps_the_report_local(self):
         client = MagicMock()

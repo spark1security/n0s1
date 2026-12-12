@@ -455,7 +455,11 @@ class Spark1(http_client.HttpClient):
         super().__init__(uri=self.base_url, logging=logging, headers=headers)
         self.last_upload_ok = False   # set by upload_report: the backend stored the report
 
-    def is_connected(self, config=None):
+    def is_connected(self, config=None, timeout=None):
+        """POST the scan target and report format to /api/v1/auth. True if the API key is valid.
+
+        The backend counts the call as usage whether or not there is a valid key.
+        """
         if config is None:
             config = {}
         data = {
@@ -464,7 +468,7 @@ class Spark1(http_client.HttpClient):
         }
         auth_url = self.base_url + "/api/v1/auth"
         try:
-            r = self._post_request(auth_url, json=data)
+            r = self._post_request(auth_url, json=data, timeout=timeout)
             if r.status_code == 200:
                 session_token = r.json().get("token", "")
                 if session_token and len(session_token) > 0:

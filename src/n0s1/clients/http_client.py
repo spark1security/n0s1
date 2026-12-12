@@ -66,7 +66,8 @@ class HttpClient:
         return response
 
     def _post_request(
-            self, url: str = None, params: dict = None, headers: dict = None, data=None, json: dict = None
+            self, url: str = None, params: dict = None, headers: dict = None, data=None, json: dict = None,
+            timeout=None
     ) -> Response:
         if url is None or len(url) <= 0:
             url = self.uri
@@ -77,6 +78,7 @@ class HttpClient:
                 headers={**headers, **self.headers},
                 data=data,
                 json=json,
+                timeout=timeout,
             )
         else:
             response = requests.post(
@@ -85,6 +87,7 @@ class HttpClient:
                 headers=self.headers,
                 data=data,
                 json=json,
+                timeout=timeout,
             )
         self.logging.debug(response.text)
         return response

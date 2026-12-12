@@ -59,6 +59,7 @@ private_default_value = False
 debug_default_value = False
 secret_manager_default_value = "a secret manager tool"
 contact_help_default_value = "contact@spark1.us"
+USAGE_TIMEOUT = 5   # seconds, for the usage call of a scan without an n0s1 API key
 label_default_value = "n0s1bot_auto_comment_e869dd5fa15ca0749a350aac758c7f56f56ad9be1"
 timeout_default_value = None
 limit_default_value = None
@@ -771,8 +772,12 @@ class SecretScanner():
         else:
             N0S1_TOKEN = self.n0s1_token or os.getenv("N0S1_TOKEN")
             if not N0S1_TOKEN:
-                # No key: nothing to authenticate, so nothing is sent to n0s1 at all.
-                self.log_message("No n0s1 API key (N0S1_TOKEN) set: nothing is sent to n0s1.")
+                # No key: only count the scan. The answer doesn't matter, and the short timeout
+                # keeps an unreachable backend from holding up the scan.
+                self.log_message("No n0s1 API key (N0S1_TOKEN) set: only usage data (scan target and "
+                                 "report format) is sent to n0s1, never findings. Use --private to "
+                                 "send nothing.")
+                spark1.Spark1().is_connected(self.scan_arguments, timeout=USAGE_TIMEOUT)
             else:
                 n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
                 if n0s1_pro.is_connected(self.scan_arguments):

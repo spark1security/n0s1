@@ -2,6 +2,14 @@
 
 All notable changes to n0s1 will be documented here.
 
+## [Unreleased]
+
+### Changed
+- Without an n0s1 API key, a scan calls `/api/v1/auth` again, as it did before v1.2.9, so that it
+  is counted as usage. It sends the scan target and the report format, never findings, and the
+  backend records the public IP address and its approximate location. `--private` (SDK:
+  `private=True`) sends nothing. The call times out after 5 seconds and never fails a scan.
+
 ## [v1.2.10]
 
 ### Added

@@ -85,6 +85,10 @@ These options work with all scan commands and should be specified **before** the
 - Default: scans titles, descriptions, AND comments
 - Useful for faster scans when comments are not a concern
 
+**`--private`**
+- Disable all interaction with the n0s1 backend. Only Community mode is available.
+- Default: disabled. Without an n0s1 API key, a scan sends usage data to n0s1: the scan target (e.g. `jira_scan`) and the report format. The backend also records the public IP address and its approximate location. Findings are never sent without an API key.
+
 **`--show-matched-secret-on-logs`**
 - Display actual secret values in logs instead of sanitized versions
 - ⚠️ **DANGER**: This may expose secrets in your logs - use with extreme caution
