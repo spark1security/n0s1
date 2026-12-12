@@ -2,7 +2,7 @@
 
 All notable changes to n0s1 will be documented here.
 
-## [Unreleased]
+## [v1.2.12]
 
 ### Changed
 - Without an n0s1 API key, a scan calls `/api/v1/auth` again, as it did before v1.2.9, so that it
