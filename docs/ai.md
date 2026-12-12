@@ -544,6 +544,7 @@ The SDK does not read env vars automatically for platform credentials. Load them
 | Variable | Used for |
 |---|---|
 | `N0S1_TOKEN` | n0s1 API key — Professional mode uploads and AI analysis |
+| `N0S1_SERVER` | n0s1 backend URL (default `https://n0s1.spark1.us`); the API key must come from that backend |
 | `JIRA_TOKEN` | Jira / Confluence API key |
 | `JIRA_SERVER` | Jira / Confluence server URL |
 | `JIRA_EMAIL` | Jira / Confluence user email |

@@ -930,7 +930,9 @@ class SecretScanner():
         if report_uuid:
             status_data = n0s1_pro.get_scan_status(report_uuid)
             if status_data is None:
-                self.log_message(f"Report [{report_uuid}] not found on backend.")
+                reason = n0s1_pro.last_status_error
+                self.log_message(f"Report [{report_uuid}] "
+                                 f"{reason if isinstance(reason, str) else 'not found on backend'}.")
                 return "error"
 
             ai_status = status_data.get("ai_analysis_status")

@@ -85,10 +85,6 @@ These options work with all scan commands and should be specified **before** the
 - Default: scans titles, descriptions, AND comments
 - Useful for faster scans when comments are not a concern
 
-**`--private`**
-- Disable all interaction with the n0s1 backend. Only Community mode is available.
-- Default: disabled. Without an n0s1 API key, a scan sends usage data to n0s1: the scan target (e.g. `jira_scan`) and the report format. The backend also records the public IP address and its approximate location. Findings are never sent without an API key.
-
 **`--show-matched-secret-on-logs`**
 - Display actual secret values in logs instead of sanitized versions
 - ⚠️ **DANGER**: This may expose secrets in your logs - use with extreme caution
@@ -115,11 +111,13 @@ These options work with all scan commands and should be specified **before** the
 - n0s1 API key for Professional mode (uploading reports, running AI analysis).
 - Overrides the `N0S1_TOKEN` environment variable when both are set.
 - Visit [n0s1.spark1.us](https://n0s1.spark1.us) to issue a token.
+- To use another n0s1 backend, set the `N0S1_SERVER` environment variable to its URL. The API key must come from that backend.
 
 **`--private`**
 - Enable private mode to disable all interaction with the n0s1 backend service
 - ⚠️ Authentication required for Professional mode is turned off when Private mode is enabled
 - Only Community mode is supported in this configuration
+- Default: disabled. Without an n0s1 API key, a scan sends usage data to n0s1: the scan target (e.g. `jira_scan`) and the report format. The backend also records the public IP address and its approximate location. Findings are never sent without an API key.
 
 **`--debug`**
 - Enable debug mode for verbose logging

@@ -431,17 +431,18 @@ def _execute_request(req: dict, timeout: int = 15, max_body: int = _DEFAULT_BODY
         return {"status_code": None, "headers": {}, "body": "", "error": error}
 
 
+DEFAULT_SERVER = "https://n0s1.spark1.us"
+
+
 class Spark1(http_client.HttpClient):
     def __init__(self, headers: dict = None, server: str = None, options: dict[str, str] = None,
                  basic_auth: tuple[str, str] = None, token_auth: str = None, validate=False,
                  get_server_info: bool = True, async_: bool = False, async_workers: int = 5,
                  max_retries: int = 3, timeout: int = None,
                  auth: tuple[str, str] = None):
-        self.base_url = "https://n0s1.spark1.us"
-        # self.base_url = "http://127.0.0.1:5000"
+        # N0S1_SERVER: another n0s1 backend, e.g. http://127.0.0.1:5000 in development.
+        self.base_url = (server or os.getenv("N0S1_SERVER", "").strip() or DEFAULT_SERVER).rstrip("/")
         self.local_ip = _get_local_ip()
-        if server:
-            self.base_url = server
         authorization = basic_auth
         if token_auth:
             authorization = token_auth
@@ -454,6 +455,7 @@ class Spark1(http_client.HttpClient):
             headers["Authorization"] = authorization
         super().__init__(uri=self.base_url, logging=logging, headers=headers)
         self.last_upload_ok = False   # set by upload_report: the backend stored the report
+        self.last_status_error = None   # set by get_scan_status: why it returned None
 
     def is_connected(self, config=None, timeout=None):
         """POST the scan target and report format to /api/v1/auth. True if the API key is valid.
@@ -611,6 +613,7 @@ class Spark1(http_client.HttpClient):
         return None
 
     def get_scan_status(self, report_uuid: str):
+        self.last_status_error = None
         if not report_uuid:
             return None
         url = f"{self.base_url}/api/v1/scans/{report_uuid}"
@@ -618,8 +621,16 @@ class Spark1(http_client.HttpClient):
             r = self._get_request(url)
             if r.status_code == 200:
                 return r.json()
+            if r.status_code == 404:
+                self.last_status_error = f"not found on {self.base_url}"
+            elif r.status_code in (401, 403):
+                self.last_status_error = (f"can't be read: {self.base_url} refused the n0s1 API key "
+                                          f"(HTTP {r.status_code})")
+            else:
+                self.last_status_error = f"can't be read: {self.base_url} answered HTTP {r.status_code}"
         except Exception as ex:
             logging.info(str(ex))
+            self.last_status_error = f"can't be read: {self.base_url} could not be reached"
         return None
 
     def upload_responses(self, report_uuid: str, report: dict, include_secrets: bool = True):

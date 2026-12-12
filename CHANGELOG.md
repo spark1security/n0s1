@@ -12,6 +12,11 @@ All notable changes to n0s1 will be documented here.
 
 ### Added
 - MCP: `private` on every scan tool sends nothing to the n0s1 backend, like `--private`.
+- `N0S1_SERVER` environment variable: use another n0s1 backend, e.g. a local one in development.
+
+### Fixed
+- `analyze` said "not found on backend" for every failed lookup. It now says whether the report is
+  missing, the API key was refused, or the server could not be reached, and names the server.
 
 ## [v1.2.10]
 
