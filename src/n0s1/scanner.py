@@ -31,6 +31,11 @@ try:
 except:
     import n0s1.reporting.report_gitlab as report_gitlab
 
+try:
+    import decoders
+except:
+    import n0s1.decoders as decoders
+
 global n0s1_version, DEBUG
 
 try:
@@ -585,10 +590,13 @@ class SecretScanner():
         show_matched_secret_on_logs = scan_text_result.get("scan_arguments", {}).get("show_matched_secret_on_logs",
                                                                                      False)
         line_number = scan_text_result.get("line_number", -1)
+        encoding = scan_text_result.get("encoding") or []
 
         finding_info = "Platform:[{platform}] Field:[{field}] ID:[{regex_config_id}] Description:[{regex_config_description}] Regex: {regex}\n############## Sanitized Secret Leak ##############\n {leak}\n############## Sanitized Secret Leak ##############"
         finding_info = finding_info.format(regex_config_id=regex_id, regex_config_description=regex_description,
                                            regex=regex, platform=platform, field=field, leak=sanitized_secret)
+        if encoding:
+            finding_info = f"Encoding:[{' > '.join(encoding)}] " + finding_info
 
         self.log_message("\nPotential secret leak regex match!")
         self.log_message(finding_info)
@@ -612,11 +620,15 @@ class SecretScanner():
 
         self.log_message("\n\n")
         finding_id = f"{url}_{sanitized_secret}"
+        if encoding:  # several secrets of one encoded blob share its sanitized text
+            finding_id += f"_{scan_text_result.get('secret', '')}"
         finding_id = _sha1_hash(finding_id)
         new_finding = {"id": finding_id, "url": url, "secret": reported_secret, "mocked_secret": mocked_secret,
                        "details": {"matched_regex_config": scan_text_result["matched_regex_config"],
                                    "platform": platform, "ticket_field": field}
                        }
+        if encoding:
+            new_finding["details"]["encoding"] = encoding
 
         if url_with_line_number:
             new_finding["url"] = leak_url
@@ -1319,6 +1331,9 @@ def _replace_spans(text, matches, replacement_for):
     parts, new_spans, pos, out_len = [], [], 0, 0
     for match in matches:
         begin, end = match["span"]
+        if new_spans and end <= pos:  # inside the previous match (several secrets in one blob)
+            new_spans.append(new_spans[-1])
+            continue
         begin, end = max(begin, pos), max(end, pos)  # whole matches of separate secrets may touch
         parts.append(text[pos:begin])
         out_len += begin - pos
@@ -1331,24 +1346,67 @@ def _replace_spans(text, matches, replacement_for):
     return "".join(parts), new_spans
 
 
+_CONTEXT_CHUNK = 20
+
+
+def _find_all_secret_matches(regex_config, text, depth=decoders.MAX_DECODE_DEPTH):
+    """The secrets in text (see _find_secret_matches) plus those hidden in encoded blobs of text.
+
+    Each match carries "secret" (the matched text, decoded) and "encoding" (the decoders that
+    revealed it, outermost first; empty for a plain-text secret). For an encoded secret, "span"
+    and "token" are the span of the outermost encoded blob in text, and "decoded_context" is the
+    redacted text around the secret in the layer where it was found.
+    """
+    if _text_matches_any_regex(text, regex_config.get("allowlist", {}).get("regexes", [])):
+        return []
+    matches = [dict(m, secret=text[m["span"][0]:m["span"][1]], encoding=[])
+               for m in _find_secret_matches(regex_config, text)]
+    if depth > 0:
+        matches += _find_encoded_matches(regex_config, text, depth)
+    return sorted(matches, key=lambda m: m["span"])
+
+
+def _find_encoded_matches(regex_config, text, depth):
+    results = []
+    for decoder, span, decoded in decoders.find_encoded(text):
+        inner = _find_all_secret_matches(regex_config, decoded, depth - 1)
+        if not inner:
+            continue
+        plain = [m for m in inner if not m["encoding"]]
+        redacted, redacted_spans = _replace_spans(decoded, plain, lambda m: "<REDACTED>")
+        for m, (b, e) in zip(plain, redacted_spans):
+            m["decoded_context"] = redacted[max(b - _CONTEXT_CHUNK, 0):e + _CONTEXT_CHUNK]
+        for m in inner:
+            results.append(dict(m, span=span, token=span, encoding=[decoder.name] + m["encoding"]))
+    return results
+
+
+def _mocked_replacement(match):
+    example = match["rule"].get("example", "<REDACTED>")
+    return decoders.encode_chain(example, match["encoding"]) if match["encoding"] else example
+
+
 def match_all_regex(regex_config, text):
     """Every leaked secret in text, ordered by position, one dict per distinct secret value.
+
+    Secrets hidden in encoded blobs (base64, possibly several times over) are found too: their
+    "secret" is the decoded value, "encoding" lists the decoders that revealed it (outermost
+    first), and their position in text is that of the encoded blob.
 
     The masked (mocked_secret) and redacted (sanitized_secret) texts of each finding hide every
     secret found in the text, not only the finding's own, so no other secret leaks through them.
     """
-    matches = _find_secret_matches(regex_config, text)
+    matches = _find_all_secret_matches(regex_config, text)
     if not matches:
         return []
 
-    mocked_all, mocked_spans = _replace_spans(
-        text, matches, lambda m: m["rule"].get("example", "<REDACTED>"))
+    mocked_all, mocked_spans = _replace_spans(text, matches, _mocked_replacement)
     redacted_all, redacted_spans = _replace_spans(text, matches, lambda m: "<REDACTED>")
 
     results, seen = [], set()
     for match, mocked_span, redacted_span in zip(matches, mocked_spans, redacted_spans):
         begin, end = match["span"]
-        secret = text[begin:end]
+        secret = match["secret"]
         if secret in seen:
             continue
         seen.add(secret)
@@ -1356,13 +1414,19 @@ def match_all_regex(regex_config, text):
         if len(mocked_text) > 10000 or secret.lower() in mocked_text.lower():
             chunk = 2000
             mocked_text = mocked_all[max(mocked_span[0] - chunk, 0):mocked_span[1] + chunk]
-        chunk = 20
+        chunk = _CONTEXT_CHUNK
         sanitized_text = redacted_all[max(redacted_span[0] - chunk, 0):redacted_span[1] + chunk]
         snippet_text = text[max(begin - chunk, 0):end + chunk]
+        encoding = match["encoding"]
+        if encoding:
+            chain = " > ".join(encoding)
+            sanitized_text += f"\n[decoded {chain}: {match['decoded_context']}]"
+            snippet_text += f"\n[decoded {chain}: {secret}]"
         line_number = len(text[:begin].split("\n"))
         results.append({"matched_regex_config": match["rule"], "secret": secret,
                         "sanitized_secret": sanitized_text, "mocked_secret": mocked_text,
-                        "snippet_text": snippet_text, "line_number": line_number})
+                        "snippet_text": snippet_text, "line_number": line_number,
+                        "encoding": encoding})
     return results
 
 
