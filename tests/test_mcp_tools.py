@@ -517,6 +517,30 @@ class TestToolFunctions(unittest.TestCase):
                     tool("org/repo", clone=clone, ctx=_patched_ctx())
                     self.assertEqual(MockScanner.call_args[1].get("clone"), expected)
 
+    def test_git_history_passes_with_clone_and_fails_without(self):
+        from n0s1.mcp_tools.tools import scan_github, scan_gitlab
+        for tool in (scan_github, scan_gitlab):
+            with self.subTest(tool=tool.__name__), \
+                    patch("n0s1.mcp_tools.tools._scanner.SecretScanner") as MockScanner:
+                MockScanner.return_value = _make_mock_scanner()
+                tool("org/repo", clone=True, git_history=True, ctx=_patched_ctx())
+                self.assertEqual(MockScanner.call_args[1].get("git_history"), True)
+                MockScanner.reset_mock()
+                result = tool("org/repo", git_history=True, ctx=_patched_ctx())
+                MockScanner.assert_not_called()
+                self.assertEqual(result.status, "failed")
+                self.assertIn("git_history needs clone=true", result.message)
+
+    def test_findings_flag_history_only_versions(self):
+        from n0s1.mcp_tools.tools import _build_findings
+        report = {"findings": {"f1": {
+            "url": "https://github.com/o/r/blob/abc123/old.py#L2", "secret": "<REDACTED>",
+            "details": {"matched_regex_config": {"id": "github-pat"},
+                        "git": {"branches": ["main"], "commit": "abc123", "history": True}}}}}
+        (finding,) = _build_findings(report, None)
+        self.assertEqual((finding.history, finding.branches), (True, ["main"]))
+        self.assertTrue(finding.model_dump()["history"])
+
     def test_findings_list_their_git_branches(self):
         from n0s1.mcp_tools.tools import _build_findings
         report = {"findings": {
@@ -532,6 +556,7 @@ class TestToolFunctions(unittest.TestCase):
         self.assertEqual(git_finding.model_dump()["branches"], ["main", "dev"])
         # Left out of the output, not null, when the scan did not read git.
         self.assertNotIn("branches", by_file["https://github.com/o/r/blob/main/b.py#L1"].model_dump())
+        self.assertNotIn("history", git_finding.model_dump())  # left out unless True
 
     def test_failed_scan_returns_failed_status(self):
         from n0s1.mcp_tools.tools import scan_jira

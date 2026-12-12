@@ -21,7 +21,7 @@ class Severity(str, Enum):
 # Verdict fields: set once AI analysis has judged the finding, left out of the output before.
 _VERDICT_FIELDS = ("id", "leak_status", "leak_reason", "rule_result", "analysis")
 # Optional fields left out of the output when absent, as the verdict fields are.
-_OPTIONAL_FIELDS = _VERDICT_FIELDS + ("branches",)
+_OPTIONAL_FIELDS = _VERDICT_FIELDS + ("branches", "history")
 
 
 class Finding(BaseModel):
@@ -43,6 +43,10 @@ class Finding(BaseModel):
     # Git branches holding the leaked file version (scans that read git: clone, git_branches),
     # default branch first. file then names the first one (or links to its commit).
     branches: Optional[List[str]] = None
+    # True when the leaked file version is only in the git history (git_history): no branch
+    # holds it anymore, but the secret was committed and still has to be rotated. file then
+    # names the commit that added it, and branches those whose history holds that commit.
+    history: Optional[bool] = None
 
     @model_serializer(mode="wrap")
     def _drop_empty_verdict(self, handler):

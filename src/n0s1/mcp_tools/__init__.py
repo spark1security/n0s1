@@ -31,6 +31,7 @@ from n0s1.mcp_tools.tools import (
     scan_zendesk,
     scan_outcome,
     finding_branches,
+    finding_history,
 )
 from n0s1.mcp_tools.usage import usage_block
 
@@ -50,6 +51,7 @@ __all__ = [
     "redact_match",
     "scan_outcome",
     "finding_branches",
+    "finding_history",
     "usage_block",
     # Tools
     "scan_jira",
