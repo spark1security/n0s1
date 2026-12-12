@@ -493,21 +493,22 @@ n0s1 analyze \
   --report-file report.json
 ```
 
-### Workflow B: Analyze an existing report file
+### Workflow B: Continue from the report file
+
+`analyze` can read the report UUID from the file that a scan with `--ai-analysis` saved:
 
 ```bash
-# Submit a previously saved report for analysis
-n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-file report.json
-
 # Check status / advance (re-run until status is "complete")
-n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file report.json
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-file report.json
 ```
+
+AI analysis can't be added to a report whose scan ran without `--ai-analysis`: run a new scan.
 
 ### `analyze` command reference
 
 ```bash
 n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--wait [MINUTES]]
-             [--revoke <finding-id> ... --confirm-revoke] [--cancel]
+             [--validate [<finding-id>]] [--revoke <finding-id> ... --confirm-revoke] [--cancel]
 ```
 
 **Options:**
@@ -516,13 +517,16 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 - `--report-file <path>` — Path to a local report JSON file. Used to read the UUID and to inject real credentials when the backend is waiting for the client. Whenever the file exists it is loaded, also when `--report-uuid` is given; it is ignored if its `uuid` belongs to another report. Without `--allow-secret-upload` the encrypted secrets live only in this file, so pass both `--report-uuid` and `--report-file`.
 - `--n0s1-api-key <key>` — n0s1 API key (or set `N0S1_TOKEN`).
 - `--wait [MINUTES]` — Block until analysis completes or `MINUTES` elapse (default 30 when `--wait` is given without a value). Polls at the interval the backend suggests (minimum 5 seconds; 30 seconds with older backends) and logs progress. Useful for CI/CD pipelines that cannot implement their own retry loop.
+- `--validate [<finding-id>]` — Test the report's credentials again: all of them, or only this finding (repeat the flag for several); see [Validating credentials again](#validating-credentials-again). Can't be combined with `--revoke` or `--cancel`.
 - `--revoke <finding-id>` — Approve revoking the live credential of this finding. Repeat the flag for several findings. Requires `--confirm-revoke`; see [Revoking a live credential](#revoking-a-live-credential).
 - `--confirm-revoke` — Confirm the revocations requested with `--revoke`. Without it, `analyze` only prints the warning and approves nothing.
-- `--cancel` — Cancel the report's AI analysis instead of advancing it; see [Cancelling an AI analysis](#cancelling-an-ai-analysis). Can't be combined with `--revoke`.
+- `--cancel` — Cancel the report's AI analysis instead of advancing it; see [Cancelling an AI analysis](#cancelling-an-ai-analysis). Can't be combined with `--revoke` or `--validate`.
 
 **The report file is kept in sync.** Every `analyze` call rewrites `--report-file` (atomically) with the backend's current view: `n0s1_tasks` for the report and `ai_report`, `leak_status` and `leak_reason` for each finding. Data that exists only locally is kept, and plaintext secrets are never written. Read this file to decide whether to call `analyze` again.
 
-**Secrets are used once per key.** Each report's encrypted secrets are tied to a one-time key. After a validation step, secrets still needed for a later step (analysis or revocation) are encrypted again under a new key; the others are dropped. If the key was already used or has expired, `analyze` skips those findings and asks you to run a new scan.
+**Each key is used once.** Each report's encrypted secrets are tied to a one-time key. After every step that uses it, the secrets are encrypted again under a new key, so that you can [validate them again](#validating-credentials-again) or [revoke them](#revoking-a-live-credential). If the key was already used or has expired, `analyze` skips those findings and asks you to run a new scan.
+
+**How long secrets are kept.** For scans with `--ai-analysis`, the key is kept for 7 days after the scan or its last validation, and never longer than 30 days after the scan. It is deleted earlier when you cancel the analysis or delete the scan. Without the key the encrypted secrets can't be read. Scans without `--ai-analysis` keep no secrets.
 
 **Status values printed during the workflow:**
 
@@ -548,6 +552,30 @@ n0s1 analyze [global options] [--report-uuid <uuid>] [--report-file <path>] [--w
 
 Exit code `2` is the machine-readable signal for "not ready yet." Automated workflows can branch on it without parsing log output.
 
+### Validating credentials again
+
+After you rotate or revoke a credential, test it again to check that the leaked one no longer works:
+
+```bash
+# Test every credential in the report again
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file report.json \
+  --validate --wait
+
+# Test only this finding
+n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file report.json \
+  --validate <finding-id> --wait
+```
+
+You can do this as many times as you want, also for credentials revoked through n0s1, until 7 days after the last validation (30 days after the scan at most). Each validation starts the 7 days again. Only the chosen findings are tested; the others keep their verdict. If a validation fails, the findings keep the verdict they had.
+
+- ⚠️ As with `--ai-analysis`, the credentials are tested live.
+- Without `--wait`, run `analyze` again **without** `--validate` until the status is `complete`. With `--validate`, a finished report is tested once more.
+- Unless the scan used `--allow-secret-upload`, the encrypted secrets are only in the report file: pass the same `--report-file`.
+- The secret tested is the one found by the scan. To look for new secrets, or when the time is over, run a new scan with `--ai-analysis`.
+- From Python: `SecretScanner(report_uuid=..., validate=True)`, or a list of finding IDs, then `analyze()` or `analyze_blocking(minutes)`.
+
+You can also validate from the dashboard, on the scan page or in a finding's details. It isn't available from the MCP `analyze_report` tool.
+
 ### Revoking a live credential
 
 When the AI analysis finds a credential that still works and the detection rule knows how to revoke it, the finding's `ai_report` offers a revocation. Revocation is **permanent**: the credential stops working for everyone who uses it, including legitimate services.
@@ -562,7 +590,7 @@ n0s1 analyze --n0s1-api-key $N0S1_TOKEN --report-uuid <uuid> --report-file repor
   --revoke <finding-id> --revoke <another-finding-id> --confirm-revoke
 ```
 
-The approval is recorded on the backend. The revocation request runs, once, with the real credential on this or the next `analyze` call, and the validation requests run again to confirm the credential no longer works. All responses are redacted before they are stored or uploaded. Findings that can still be revoked keep their encrypted secret until revocation is no longer possible.
+The approval is recorded on the backend. The revocation request runs, once, with the real credential on this or the next `analyze` call, and the validation requests run again to confirm the credential no longer works. All responses are redacted before they are stored or uploaded. A credential can be revoked through n0s1 once, while its secret is kept; [validate it again](#validating-credentials-again) whenever you want to check that it stays dead.
 
 Revocation is only available from the CLI and the SDK, not from the MCP `analyze_report` tool. The MCP tool never sends a revocation either: while one is approved for a report, it skips the validation step, sends nothing and returns `revocation_pending`. Run `n0s1 analyze` yourself to send it.
 
@@ -836,9 +864,9 @@ Claude will call `scan_jira` with `ai_analysis=true` and return a `report_uuid`.
 
 Claude will call `analyze_report` with the UUID and `report_file`, execute the HTTP validator requests, and re-upload the enriched report. Call again once more: when the analysis is complete, `analyze_report` returns the number of findings per verdict, and `get_scan_findings` returns each finding's verdict (`leak_status`, `leak_reason`).
 
-**Option B — analyze an existing report file:**
+**Option B — continue from the report file of a scan with AI analysis:**
 
-Ask Claude: *"Submit `./report.json` for AI analysis using n0s1 key `$N0S1_TOKEN`."*
+Ask Claude: *"Advance the AI analysis of `./report.json` using n0s1 key `$N0S1_TOKEN`."*
 
 Claude will call `analyze_report` with the UUID extracted from the file. Repeat as above until complete.
 
@@ -949,8 +977,8 @@ echo "All scans complete. Review report files."
 - For self-signed certificates in test environments: `--insecure` (not recommended for production)
 - Ensure system certificates are up to date
 
-**AI analysis: "the one-time report key ... was already used or expired"**
-- The encrypted secrets in the report can no longer be decrypted, so those findings were not validated
+**AI analysis: "their encrypted credentials are not available for report ..."**
+- The one-time report key was already used or expired, or the secrets are in another report file, so those findings were not validated
 - Run a new scan with `--ai-analysis` to validate them
 - Without `--allow-secret-upload`, pass the same `--report-file` to every `analyze` call: it holds the secrets re-encrypted for the next step
 

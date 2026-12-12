@@ -84,7 +84,7 @@ class ValidatorSecretsTest(unittest.TestCase):
         self.client._patch_request = MagicMock(return_value=MagicMock(status_code=200))
         self.client.upload_responses("u-1", out)
         self.assertEqual(self.client._patch_request.call_args.kwargs["json"]["rekey"],
-                         {"encrypted_key": key_b64})
+                         {"encrypted_key": key_b64, "finding_ids": ["no_validator"]})
         self.assertIsNone(self.client._pending_rekey)
         self.client.upload_responses("u-1", out)
         self.assertNotIn("rekey", self.client._patch_request.call_args.kwargs["json"])

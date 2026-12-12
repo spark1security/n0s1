@@ -201,6 +201,17 @@ def init_argparse() -> argparse.ArgumentParser:
         ),
     )
     parent_parser.add_argument(
+        "--validate",
+        dest="validate",
+        action="append",
+        nargs="?",
+        const="",
+        metavar="FINDING_ID",
+        help="With the analyze command: test the report's credentials again, to see which ones still work. "
+             "Give a finding ID to test only that one (repeatable). Works for scans that ran with "
+             "--ai-analysis, for a limited time after the scan or the last validation.",
+    )
+    parent_parser.add_argument(
         "--revoke",
         dest="revoke",
         action="append",
@@ -531,6 +542,7 @@ def main():
     secret_scanner.set(wait=getattr(args, "wait", None))
     secret_scanner.set(revoke=getattr(args, "revoke", None) or [],
                        confirm_revoke=bool(getattr(args, "confirm_revoke", False)))
+    secret_scanner.set(validate=getattr(args, "validate", None))
     secret_scanner.set(cancel=bool(getattr(args, "cancel", False)))
     secret_scanner.set(allow_secret_upload=getattr(args, "allow_secret_upload", False))
     secret_scanner.set(report_uuid=getattr(args, "report_uuid", None))
