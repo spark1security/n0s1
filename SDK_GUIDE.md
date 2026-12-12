@@ -133,6 +133,17 @@ scanner.SecretScanner(
     map=None,                       # Mapping depth level
     map_file=None,                  # Map file path
     scope=None,                     # Search query/scope
+    max_items=None,                 # int: stop after this many items (tickets, pages, files...); None = no cap
+
+    # local_scan: what to skip
+    exclude=None,                   # list[str]: extra file/folder names to skip
+    default_excludes=True,          # bool: False also scans node_modules, dist, .git/objects, ...
+
+    # Git (local_scan, github_scan, gitlab_scan)
+    git_branches=False,             # bool, local_scan: also scan the latest commit of every branch
+    git_history=False,              # bool: also scan every older file version in git history
+                                    #   (local_scan: implies git_branches; github/gitlab: needs clone=True)
+    clone=False,                    # bool, github/gitlab: scan a temporary clone instead of the API
 
     # AI analysis
     report_uuid=None,               # str: UUID to assign to the scan report; also used by analyze() to identify a previously uploaded report
@@ -287,7 +298,21 @@ scanner_instance = scanner.SecretScanner(
     private=True
 )
 result = scanner_instance.scan()
+
+# Also scan every branch of the git repositories under the path, then every older
+# file version in their history (git_history implies git_branches)
+scanner_instance = scanner.SecretScanner(
+    target="local_scan",
+    scan_path="/path/to/project",
+    exclude=["fixtures", "build"],
+    git_history=True,
+)
+result = scanner_instance.scan()
 ```
+
+Findings from git use `<repo>@<branch>:<file>#L<line>` as their `url` (`<repo>@<commit>:<file>#L<line>`
+for a version only in the history) and carry `details.git` (see [Report Structure](#report-structure)).
+Git is read with the `git` program when installed, else with the bundled `dulwich` library.
 
 ### Slack Scan
 
@@ -343,7 +368,24 @@ scanner_instance = scanner.SecretScanner(
     scope="search:org:myorg action in:name"
 )
 result = scanner_instance.scan()
+
+# Scan every branch, and every older file version, from a temporary clone instead of the API
+scanner_instance = scanner.SecretScanner(
+    target="github_scan",
+    owner="myorg",
+    repo="myrepo",
+    api_key="ghp_xxxxxxxxxxxx",
+    clone=True,
+    git_history=True,  # optional; needs clone=True
+)
+result = scanner_instance.scan()
 ```
+
+With `clone=True` the repository is cloned into a temporary folder and deleted after the scan; the
+token is sent in an HTTP header, never in the clone URL. A finding's `url` is the permalink of the
+commit and line (`https://github.com/myorg/myrepo/blob/<sha>/<path>#L<line>`). Its ID stays the
+same as in API mode, so findings don't change ID when you switch. `git_history` without `clone`
+raises no error but is ignored; the CLI refuses it.
 
 ### GitLab Scan
 
@@ -355,6 +397,16 @@ scanner_instance = scanner.SecretScanner(
     owner="mygroup",
     repo="myproject",
     api_key="glpat-xxxxxxxxxxxx"
+)
+result = scanner_instance.scan()
+
+# From a temporary clone, as for GitHub (clone=True, optionally git_history=True)
+scanner_instance = scanner.SecretScanner(
+    target="gitlab_scan",
+    owner="mygroup",
+    repo="myproject",
+    api_key="glpat-xxxxxxxxxxxx",
+    clone=True,
 )
 result = scanner_instance.scan()
 
@@ -502,7 +554,7 @@ for r in scanner.scan_text_all(regex_config, "token: glpat-..."):
     print(r["matched_regex_config"]["id"], r["line_number"], r["sanitized_secret"])
 ```
 
-Each result has `matched_regex_config` (the rule), `secret`, `sanitized_secret` (a short window around the secret with every secret replaced by `<REDACTED>`), `mocked_secret` (the text with every secret replaced by its rule's `example`), `snippet_text` and `line_number`. `scan_text(regex_config, text)` returns `(matched, result)` for the first secret only.
+Each result has `matched_regex_config` (the rule), `secret`, `sanitized_secret` (a short window around the secret with every secret replaced by `<REDACTED>`), `mocked_secret` (the text with every secret replaced by its rule's `example`), `snippet_text`, `line_number` and `encoding` (see [Encoded Secrets](#encoded-secrets-and-custom-decoders); empty for a plain match). `scan_text(regex_config, text)` returns `(matched, result)` for the first secret only.
 
 ### Custom Regex Patterns
 
@@ -525,6 +577,49 @@ scanner_instance = scanner.SecretScanner(
 )
 result = scanner_instance.scan()
 ```
+
+### Encoded Secrets and Custom Decoders
+
+Every scan also looks inside encoded content: a secret behind base64, URL encoding
+(`%67%6c%70...`), HTML entities (`&#103;&#108;...`), escaped Unicode (`\u0067\u006c...`) or UTF-16
+is found, even when encoded several times over (up to 10 levels). Nothing to turn on. For such a
+finding:
+- `secret` is the decoded value, and `encoding` (in the report: `details.encoding`) lists the
+  encodings that hid it, outermost first, e.g. `["base64", "base64"]`;
+- `sanitized_secret` ends with `[decoded base64 > base64: ...<REDACTED>...]`, the decoded context;
+- `mocked_secret` re-encodes the rule's `example` the same way, so the masked text keeps its shape.
+
+Decoders live in `n0s1.decoders`. To add an encoding, subclass `Decoder` with a `name`, a `pattern`
+matching candidate blobs, `decode` (text, or bytes that the UTF-8/UTF-16 charsets turn into text;
+`None` when the blob isn't valid) and `encode` (its inverse, used for `mocked_secret`), then register it:
+
+```python
+import re
+import n0s1.scanner as scanner
+from n0s1 import decoders
+
+class HexDecoder(decoders.Decoder):
+    name = "hex"
+    pattern = re.compile(r"\b(?:[0-9a-fA-F]{2}){16,}\b")
+
+    def decode(self, encoded):
+        try:
+            return bytes.fromhex(encoded)
+        except ValueError:
+            return None
+
+    def encode(self, value):
+        return (value.encode("utf-8") if isinstance(value, str) else value).hex()
+
+decoders.register_decoder(HexDecoder())   # every scan in this process now decodes hex too
+
+for r in scanner.scan_text_all(regex_config, "key: 676c7061742d..."):
+    print(r["matched_regex_config"]["id"], r["encoding"])   # gitlab-pat ['hex']
+```
+
+`decoders.get_decoders()` lists the active decoders and `decoders.set_decoders([...])` replaces them
+(`set_decoders([])` turns decoding off). `register_charset` / `set_charsets` do the same for the
+charsets used to read decoded bytes.
 
 ### Custom Logging
 
@@ -867,6 +962,10 @@ result.usage.tokens_saved_estimate  # int
 result.usage.savings_pct    # float
 ```
 
+`scan_github` and `scan_gitlab` also take `clone=True` (scan a temporary clone of every branch
+instead of the API) and, with it, `git_history=True` (also every older file version).
+`git_history` without `clone` returns a `failed` result.
+
 Each `Finding`:
 
 ```python
@@ -875,6 +974,8 @@ finding.line            # int | None — line number if available
 finding.type            # str — regex rule id (e.g. "aws-access-key")
 finding.severity        # Severity enum: info | low | medium | high | critical
 finding.redacted_match  # str — e.g. "AKIA****MPLE" or "<REDACTED:kind>"
+finding.branches        # list[str] — findings read from git only: the branches holding the file version
+finding.history         # True — only for a version no branch holds anymore (git_history)
 ```
 
 Once AI analysis has judged a finding, it also carries its verdict (these fields are left out
@@ -976,7 +1077,17 @@ The `scan()` method returns a dictionary with the following structure:
             "details": {
                 "matched_regex_config": {"id": "aws-access-token", "description": "...", "regex": "..."},
                 "platform": "Jira",
-                "ticket_field": "description"
+                "ticket_field": "description",
+                # Only when the secret was found decoded, outermost encoding first:
+                "encoding": ["base64", "base64"],
+                # Only for findings read from git (git_branches, git_history, clone):
+                "git": {
+                    "branches": ["main", "feature"],  # branches holding this file version
+                    "path": "src/settings.py",
+                    "commit": "<sha>",
+                    "blob": "<blob sha>",
+                    "history": True                   # only for versions no branch holds anymore
+                }
             },
             # Added by AI analysis (server-owned, kept in sync by analyze()):
             "ai_report": {"verdict": {"leak_status": "...", "leak_reason": "..."}, ...}
@@ -1025,6 +1136,12 @@ The `scan()` method returns a dictionary with the following structure:
 | `revoke`                      | str \| list[str] | None | Finding IDs whose live credential `analyze()` approves revoking (permanent) |
 | `confirm_revoke`              | bool | False | Confirm the revocations in `revoke`; without it only the warning is logged |
 | `cancel`                      | bool | False | `analyze()` cancels the report's AI analysis instead of advancing it |
+| `max_items`                   | int | None | Stop after this many items (tickets, pages, messages, files) on any platform. Unlike `limit` (the page size of each request), it caps the scan itself |
+| `exclude`                     | list[str] | None | `local_scan`: file or folder names to skip, on top of the default excludes |
+| `default_excludes`            | bool | True | `local_scan`: `False` also scans the folders skipped by default (`node_modules`, `dist`, `.git/objects`, ...) |
+| `git_branches`                | bool | False | `local_scan`: for git repositories in (or holding) `scan_path`, also scan the latest commit of every branch, read from git without checking out. Each file version is scanned once; versions identical to the working tree are skipped |
+| `clone`                       | bool | False | `github_scan` / `gitlab_scan`: clone each repository (bare, latest commit of every branch) into a temporary folder, deleted after the scan, and scan it instead of calling the API for every file. Faster, no rate limits. `branch` still applies |
+| `git_history`                 | bool | False | Also scan every older file version in the history of the branches (a secret committed and deleted later). `local_scan`: implies `git_branches`. `github_scan` / `gitlab_scan`: needs `clone=True` (makes a full clone instead of a shallow one) |
 | `run_revocations`             | bool | True | `False`: `analyze()` never sends an approved revocation; while one is approved it skips the validation step and returns `"revocation_pending"`. The MCP `analyze_report` tool uses `False` |
 
 ## Best Practices
