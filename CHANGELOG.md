@@ -10,6 +10,9 @@ All notable changes to n0s1 will be documented here.
   backend records the public IP address and its approximate location. `--private` (SDK:
   `private=True`) sends nothing. The call times out after 5 seconds and never fails a scan.
 
+### Added
+- MCP: `private` on every scan tool sends nothing to the n0s1 backend, like `--private`.
+
 ## [v1.2.10]
 
 ### Added

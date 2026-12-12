@@ -320,6 +320,7 @@ def scan_jira(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Jira workspace for leaked secrets.
@@ -350,6 +351,8 @@ def scan_jira(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "jira_scan",
         kwargs,
@@ -375,6 +378,7 @@ def scan_confluence(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Confluence workspace for leaked secrets.
@@ -404,6 +408,8 @@ def scan_confluence(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "confluence_scan",
         kwargs,
@@ -427,6 +433,7 @@ def scan_slack(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Slack workspace for leaked secrets.
@@ -453,6 +460,8 @@ def scan_slack(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "slack_scan",
         kwargs,
@@ -477,6 +486,7 @@ def scan_asana(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan an Asana workspace for leaked secrets.
@@ -502,6 +512,8 @@ def scan_asana(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "asana_scan",
         kwargs,
@@ -525,6 +537,7 @@ def scan_linear(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Linear workspace for leaked secrets.
@@ -550,6 +563,8 @@ def scan_linear(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "linear_scan",
         kwargs,
@@ -573,6 +588,7 @@ def scan_zendesk(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Zendesk workspace for leaked secrets.
@@ -599,6 +615,8 @@ def scan_zendesk(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "zendesk_scan",
         kwargs,
@@ -622,6 +640,7 @@ def scan_wrike(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a Wrike workspace for leaked secrets.
@@ -646,6 +665,8 @@ def scan_wrike(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "wrike_scan",
         kwargs,
@@ -672,6 +693,7 @@ def scan_github(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a GitHub repository for leaked secrets.
@@ -719,6 +741,8 @@ def scan_github(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "github_scan",
         kwargs,
@@ -746,6 +770,7 @@ def scan_gitlab(
     allow_secret_upload: bool = False,
     report_uuid: Optional[str] = None,
     max_items: Optional[int] = None,
+    private: bool = False,
     ctx: ToolContext,
 ) -> ScanResult:
     """Scan a GitLab project for leaked secrets.
@@ -796,6 +821,8 @@ def scan_gitlab(
         kwargs["report_uuid"] = report_uuid
     if max_items:
         kwargs["max_items"] = max_items
+    if private:
+        kwargs["private"] = True
     return _run_platform_scan(
         "gitlab_scan",
         kwargs,

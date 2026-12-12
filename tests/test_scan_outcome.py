@@ -160,6 +160,20 @@ class RevocationSenderTest(unittest.TestCase):
 
 
 class McpMaxItemsTest(unittest.TestCase):
+    def test_scan_tools_pass_private_to_the_scanner(self):
+        from n0s1.mcp_tools import tools
+        calls = {
+            tools.scan_jira: ["https://x"], tools.scan_confluence: ["https://x"],
+            tools.scan_zendesk: ["https://x"], tools.scan_github: ["o/r"], tools.scan_gitlab: ["o/r"],
+            tools.scan_slack: [], tools.scan_asana: [], tools.scan_linear: [], tools.scan_wrike: [],
+        }
+        for tool, args in calls.items():
+            with self.subTest(tool.__name__), patch.object(tools, "_run_platform_scan") as run:
+                tool(*args, private=True, ctx=MagicMock())
+                tool(*args, ctx=MagicMock())
+                self.assertIs(run.call_args_list[0].args[1]["private"], True)
+                self.assertNotIn("private", run.call_args_list[1].args[1])
+
     def test_scan_tools_pass_max_items_to_the_scanner(self):
         from n0s1.mcp_tools import tools
         with patch.object(tools, "_run_platform_scan", return_value="ok") as run:

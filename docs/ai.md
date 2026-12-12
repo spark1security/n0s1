@@ -663,6 +663,7 @@ Tools read credentials from environment variables by default. Passing `api_key` 
 | `api_key` | str | — | Override the env-var credential |
 | `ai_analysis` | bool | `false` | Queue async AI credential validation after upload (requires `n0s1_token`) |
 | `n0s1_token` | str | — | n0s1 API key; overrides `N0S1_TOKEN` env var |
+| `private` | bool | `false` | Send nothing to the n0s1 backend: no usage data, report upload or AI analysis, even with an API key. Not available over HTTP |
 | `allow_secret_upload` | bool | `false` | Upload encrypted secrets to the n0s1 backend. When `false`, credentials stay local and are injected during the `waiting_client` step |
 | `wait_minutes` | int | — | Block until AI analysis completes or this many minutes elapse (used with `ai_analysis=true`) |
 
