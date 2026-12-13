@@ -209,6 +209,7 @@ class SecretScanner():
         self.revoke_findings = []
         self.confirm_revoke = False
         self.validate_findings = None     # None: don't validate again; []: all findings
+        self._validate_empty_id = False
         self._validation_started = False
         self._backend_runs_validation = False
         self.cancel = False
@@ -334,11 +335,13 @@ class SecretScanner():
             self.confirm_revoke = bool(confirm_revoke)
         if validate is not None:
             # analyze() tests the report's credentials again: True for all, or finding IDs.
+            # An empty list or ID is refused by analyze(): it must never mean "all".
             if validate is False:
-                self.validate_findings = None
+                ids = None
             else:
-                ids = [] if validate is True else [validate] if isinstance(validate, str) else list(validate)
-                self.validate_findings = [] if "" in ids else ids   # "": --validate without an ID
+                ids = [validate] if validate is True or isinstance(validate, str) else list(validate)
+            self._validate_empty_id = ids is not None and (not ids or not all(ids))
+            self.validate_findings = [] if ids and True in ids else ids
             self._validation_started = False
             self._backend_runs_validation = False
         if cancel is not None:
@@ -925,6 +928,11 @@ class SecretScanner():
             return "error"
 
         n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
+
+        if self._validate_empty_id:
+            self.log_message("Nothing was validated: no finding ID was given. Use --validate without an ID "
+                             "(SDK: validate=True) to test all the report's credentials.")
+            return "error"
 
         if self.validate_findings is not None and (self.cancel or self.revoke_findings):
             self.log_message("--validate can't be used together with --cancel or --revoke.")

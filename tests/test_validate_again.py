@@ -50,7 +50,7 @@ class ArgumentTest(unittest.TestCase):
         self.assertEqual(self._findings("--validate", "f1", "--validate", "f2"), ["f1", "f2"])
 
     def test_sdk_forms(self):
-        for value, expected in ((True, []), (False, None), ("f1", ["f1"]), (["f1", "f2"], ["f1", "f2"]), ([], [])):
+        for value, expected in ((True, []), (False, None), ("f1", ["f1"]), (["f1", "f2"], ["f1", "f2"])):
             with self.subTest(value=value):
                 self.assertEqual(scanner.SecretScanner(validate=value).validate_findings, expected)
 
@@ -63,6 +63,17 @@ class StartTest(unittest.TestCase):
             self.assertEqual(status, "pending")
             client.validate_again.assert_called_once_with("u-1", expected)
             self.assertIn("until 2026-12-19", messages)
+
+    def test_an_empty_list_or_id_never_means_all(self):
+        from_cli = cli.init_argparse().parse_args(["analyze", "--validate", ""]).validate
+        for value in ([], "", [""], ["f1", ""], [None], from_cli):
+            with self.subTest(value=value):
+                client = _client()
+                status, messages = _run(client, validate=value)
+                self.assertEqual(status, "error")
+                self.assertIn("no finding ID was given", messages)
+                client.validate_again.assert_not_called()
+                client.get_scan_status.assert_not_called()
 
     def test_wait_starts_only_once(self):
         client = _client(statuses=("pending", "pending_verdict", "complete"))

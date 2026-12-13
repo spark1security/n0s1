@@ -260,7 +260,7 @@ analyzer.set(validate=["<finding-id>"])  # or validate=True
 status = analyzer.analyze_blocking(wait_minutes=30)
 ```
 
-You can do this as many times as you want, until 7 days after the scan or its last validation (30 days after the scan at most). `analyze()` returns `"error"` if the credentials can't be tested again. If you don't use `analyze_blocking()`, keep calling `analyze()` on the same object, or on a new one **without** `validate`, until it returns `"complete"`: a new object with `validate` tests a finished report once more. `validate` can't be combined with `revoke` or `cancel`, and needs an n0s1 backend that supports it.
+You can do this as many times as you want, until 7 days after the scan or its last validation (30 days after the scan at most). `analyze()` returns `"error"` if the credentials can't be tested again, or if `validate` is an empty list or ID: that tests nothing. If you don't use `analyze_blocking()`, keep calling `analyze()` on the same object, or on a new one **without** `validate`, until it returns `"complete"`: a new object with `validate` tests a finished report once more. `validate` can't be combined with `revoke` or `cancel`, and needs an n0s1 backend that supports it.
 
 **Revoking a live credential.** When the analysis finds a credential that still works and its rule supports revocation, approve it by finding ID. Revocation is permanent. Without `confirm_revoke=True`, `analyze()` only logs the warning, approves nothing and returns `"error"`.
 

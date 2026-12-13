@@ -205,7 +205,7 @@ def init_argparse() -> argparse.ArgumentParser:
         dest="validate",
         action="append",
         nargs="?",
-        const="",
+        const=True,
         metavar="FINDING_ID",
         help="With the analyze command: test the report's credentials again, to see which ones still work. "
              "Give a finding ID to test only that one (repeatable). Works for scans that ran with "
