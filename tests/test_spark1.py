@@ -434,5 +434,39 @@ class TestRetrieveKey(unittest.TestCase):
         self.assertEqual(sj["findings"]["finding_0"]["sensitive_secret"], plaintext)
 
 
+class TestServer(unittest.TestCase):
+    def test_n0s1_server_variable(self):
+        cases = [(None, None, "https://n0s1.spark1.us"), ("", None, "https://n0s1.spark1.us"),
+                 ("http://127.0.0.1:5000/", None, "http://127.0.0.1:5000"),
+                 ("http://127.0.0.1:5000", "http://other:1", "http://other:1")]
+        for value, server, expected in cases:
+            with self.subTest(value=value, server=server), patch.dict(os.environ):
+                os.environ.pop("N0S1_SERVER", None)
+                if value is not None:
+                    os.environ["N0S1_SERVER"] = value
+                self.assertEqual(Spark1(token_auth="t", server=server).base_url, expected)
+
+
+class TestStatusError(unittest.TestCase):
+    def _error(self, **kw):
+        s = Spark1(token_auth="t", server="http://backend")
+        with patch.object(s, "_get_request", **kw):
+            self.assertIsNone(s.get_scan_status("uuid"))
+        return s.last_status_error
+
+    def test_says_why_the_report_was_not_returned(self):
+        self.assertEqual(self._error(return_value=_mock_response(404)), "not found on http://backend")
+        for code in (401, 403):
+            self.assertIn("refused the n0s1 API key", self._error(return_value=_mock_response(code)))
+        self.assertIn("HTTP 500", self._error(return_value=_mock_response(500)))
+        self.assertIn("could not be reached", self._error(side_effect=ConnectionError("down")))
+
+    def test_no_error_on_success(self):
+        s = _make_spark1()
+        with patch.object(s, "_get_request", return_value=_mock_response(200, {"status": "complete"})):
+            self.assertEqual(s.get_scan_status("uuid"), {"status": "complete"})
+        self.assertIsNone(s.last_status_error)
+
+
 if __name__ == "__main__":
     unittest.main()

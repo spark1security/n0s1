@@ -2,6 +2,42 @@
 
 All notable changes to n0s1 will be documented here.
 
+## [v1.2.12]
+
+### Changed
+- Without an n0s1 API key, a scan calls `/api/v1/auth` again, as it did before v1.2.9, so that it
+  is counted as usage. It sends the scan target and the report format, never findings, and the
+  backend records the public IP address and its approximate location. `--private` (SDK:
+  `private=True`) sends nothing. The call times out after 5 seconds and never fails a scan.
+- For scans with `--ai-analysis`, the encrypted secrets and their key are kept for 7 days after the
+  scan or its last validation (30 days after the scan at most), so that the credentials can be
+  validated again or revoked. They used to be kept for 24 hours, and dropped after the validation
+  unless the credential could be revoked. They are still encrypted, each key still works once, and
+  by default the secrets stay in your report file. Cancelling the analysis or deleting the scan
+  deletes the key. Scans without `--ai-analysis` keep no secrets.
+
+### Added
+- `n0s1 analyze --report-uuid <uuid> --validate [FINDING_ID]` tests the credentials of a report
+  again, all of them or only some findings, as many times as you want in that time. Use it to check
+  that a rotated or revoked credential no longer works. SDK: `validate=True` or a list of finding
+  IDs. Needs a backend that supports it.
+- MCP: `private` on every scan tool sends nothing to the n0s1 backend, like `--private`.
+- `N0S1_SERVER` environment variable: use another n0s1 backend, e.g. a local one in development.
+
+### Security
+- A symbolic link in the scanned folder, named like a file n0s1 writes (by default
+  `n0s1_report.json`), could make a scan run from that folder overwrite another of your files with
+  the report. A repository could bring such a link. Reports and the map file now replace the link
+  instead of following it, and the `--debug` log isn't written through a link. If your report file
+  is a link on purpose, it becomes a regular file. Thanks to
+  [@kta1kri](https://github.com/kta1kri) for reporting this issue.
+
+### Fixed
+- A report's new encryption key is sent again after a network or server error. One failed request
+  used to lose the report's secrets.
+- `analyze` said "not found on backend" for every failed lookup. It now says whether the report is
+  missing, the API key was refused, or the server could not be reached, and names the server.
+
 ## [v1.2.10]
 
 ### Added

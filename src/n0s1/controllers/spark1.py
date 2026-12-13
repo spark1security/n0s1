@@ -4,6 +4,8 @@ import copy
 import logging
 import os
 import socket
+import time
+from types import SimpleNamespace
 import requests
 from requests.auth import HTTPBasicAuth
 import json
@@ -309,10 +311,31 @@ def _revocation_needs_secret(finding: dict) -> bool:
     return revocation.get("state") in ("available", "approved", "executing")
 
 
+def _json_body(response) -> dict:
+    """A response's JSON object, or {} (no response, an HTML error page, ...)."""
+    try:
+        body = response.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _validation(finding: dict) -> dict:
+    """The backend's ai_report.validation (can it be validated again, until when); {} from a
+    backend that can't validate a report again."""
+    value = (finding.get("ai_report") or {}).get("validation")
+    return value if isinstance(value, dict) else {}
+
+
 def _secret_still_needed(finding: dict) -> bool:
-    """Keep (re-encrypt) the secret only while a later step needs it: validation not run
-    yet, a call-based analysis that may still run, or a possible revocation (§8, Q7)."""
+    """Keep (re-encrypt) the secret while the backend lets the user validate again. With an
+    older backend, only while a later step needs it: validation not run yet, a call-based
+    analysis that may still run, or a possible revocation (§8, Q7)."""
     ai_report = finding.get("ai_report") or {}
+    validation = _validation(finding)
+    if validation:
+        return bool(validation.get("validate_until")) \
+            and validation.get("reason") not in ("no_secrets", "window_closed")
     if not ai_report.get("response_validator"):
         return True
     if _revocation_needs_secret(finding):
@@ -431,17 +454,24 @@ def _execute_request(req: dict, timeout: int = 15, max_body: int = _DEFAULT_BODY
         return {"status_code": None, "headers": {}, "body": "", "error": error}
 
 
+DEFAULT_SERVER = "https://n0s1.spark1.us"
+# Waits before sending a new report key again. The old key is used by then: if the new one
+# never reaches the backend, the report's secrets are lost.
+_KEY_RETRY_WAITS_S = (2, 8)
+
+
 class Spark1(http_client.HttpClient):
+    last_key_version = None    # set by retrieve_key
+    _rekeyed_findings = None   # IDs of the findings whose secrets the pending new key encrypts
+
     def __init__(self, headers: dict = None, server: str = None, options: dict[str, str] = None,
                  basic_auth: tuple[str, str] = None, token_auth: str = None, validate=False,
                  get_server_info: bool = True, async_: bool = False, async_workers: int = 5,
                  max_retries: int = 3, timeout: int = None,
                  auth: tuple[str, str] = None):
-        self.base_url = "https://n0s1.spark1.us"
-        # self.base_url = "http://127.0.0.1:5000"
+        # N0S1_SERVER: another n0s1 backend, e.g. http://127.0.0.1:5000 in development.
+        self.base_url = (server or os.getenv("N0S1_SERVER", "").strip() or DEFAULT_SERVER).rstrip("/")
         self.local_ip = _get_local_ip()
-        if server:
-            self.base_url = server
         authorization = basic_auth
         if token_auth:
             authorization = token_auth
@@ -454,8 +484,13 @@ class Spark1(http_client.HttpClient):
             headers["Authorization"] = authorization
         super().__init__(uri=self.base_url, logging=logging, headers=headers)
         self.last_upload_ok = False   # set by upload_report: the backend stored the report
+        self.last_status_error = None   # set by get_scan_status: why it returned None
 
-    def is_connected(self, config=None):
+    def is_connected(self, config=None, timeout=None):
+        """POST the scan target and report format to /api/v1/auth. True if the API key is valid.
+
+        The backend counts the call as usage whether or not there is a valid key.
+        """
         if config is None:
             config = {}
         data = {
@@ -464,7 +499,7 @@ class Spark1(http_client.HttpClient):
         }
         auth_url = self.base_url + "/api/v1/auth"
         try:
-            r = self._post_request(auth_url, json=data)
+            r = self._post_request(auth_url, json=data, timeout=timeout)
             if r.status_code == 200:
                 session_token = r.json().get("token", "")
                 if session_token and len(session_token) > 0:
@@ -515,7 +550,7 @@ class Spark1(http_client.HttpClient):
 
         Failure reasons logged:
             "consumed" (410) — key already retrieved; possible unauthorized access.
-            "expired"  (410) — 24h TTL elapsed without retrieval; re-scan or /rekey.
+            "expired"  (410) — the window to validate is over; run a new scan.
             404              — no key was uploaded for this report_uuid.
         """
         if not report_uuid:
@@ -607,6 +642,7 @@ class Spark1(http_client.HttpClient):
         return None
 
     def get_scan_status(self, report_uuid: str):
+        self.last_status_error = None
         if not report_uuid:
             return None
         url = f"{self.base_url}/api/v1/scans/{report_uuid}"
@@ -614,8 +650,16 @@ class Spark1(http_client.HttpClient):
             r = self._get_request(url)
             if r.status_code == 200:
                 return r.json()
+            if r.status_code == 404:
+                self.last_status_error = f"not found on {self.base_url}"
+            elif r.status_code in (401, 403):
+                self.last_status_error = (f"can't be read: {self.base_url} refused the n0s1 API key "
+                                          f"(HTTP {r.status_code})")
+            else:
+                self.last_status_error = f"can't be read: {self.base_url} answered HTTP {r.status_code}"
         except Exception as ex:
             logging.info(str(ex))
+            self.last_status_error = f"can't be read: {self.base_url} could not be reached"
         return None
 
     def upload_responses(self, report_uuid: str, report: dict, include_secrets: bool = True):
@@ -638,9 +682,15 @@ class Spark1(http_client.HttpClient):
             self._pending_rekey = None  # one attempt: if the upload fails, the new ciphertext isn't stored either
             if pending and pending[0] == report_uuid:
                 payload = dict(payload)
-                payload["rekey"] = {"encrypted_key": pending[1]}
+                payload["rekey"] = self._key_payload(pending[1])
         try:
-            r = self._patch_request(url, json=payload)
+            if "rekey" not in payload:
+                return self._patch_request(url, json=payload)
+            base = payload.get("report_key_version")
+            r = self._send_key(lambda: self._patch_request(url, json=payload))
+            if getattr(r, "sent_before", False) and isinstance(base, int) \
+                    and _json_body(r).get("current_key_version") == base + 1:
+                return SimpleNamespace(status_code=200)   # the first try was stored
             return r
         except Exception as ex:
             logging.info(str(ex))
@@ -709,6 +759,44 @@ class Spark1(http_client.HttpClient):
             logging.warning("claim_revocation: %s", ex)
             return False
 
+    def _key_payload(self, raw_key_b64) -> dict:
+        """The new key, and which findings' secrets it decrypts: without --allow-secret-upload
+        the backend can't see them, and needs to know what can be validated again."""
+        payload = {"encrypted_key": raw_key_b64}
+        if self._rekeyed_findings is not None:
+            payload["finding_ids"] = self._rekeyed_findings
+        return payload
+
+    def _send_key(self, send):
+        """Send a request that carries a new report key, again after a network or server
+        error. On a retry the response has sent_before=True: a 409 may then mean that an
+        earlier try was stored although its answer was lost."""
+        for attempt, wait in enumerate((*_KEY_RETRY_WAITS_S, None)):
+            try:
+                r = send()
+                if r is not None and attempt:
+                    r.sent_before = True
+                if wait is None or (r is not None and r.status_code < 500):
+                    return r
+                problem = f"HTTP {r.status_code}" if r is not None else "no response"
+            except Exception as ex:
+                if wait is None:
+                    raise
+                problem = type(ex).__name__
+            logging.warning("Could not store the new report key (%s); trying again in %ss", problem, wait)
+            time.sleep(wait)
+
+    def validate_again(self, report_uuid: str, finding_ids=None):
+        """POST /validate: test the report's credentials again (all of them, or these
+        findings). Returns (status_code, body)."""
+        url = f"{self.base_url}/api/v1/scans/{report_uuid}/validate"
+        try:
+            r = self._post_request(url, json={"finding_ids": list(finding_ids)} if finding_ids else {})
+            return (r.status_code if r is not None else None), _json_body(r)
+        except Exception as ex:
+            logging.warning("validate_again: %s", ex)
+            return None, {}
+
     def take_pending_rekey(self, report_uuid: str):
         """Return (and forget) the new key from the last execute_request_validators call."""
         pending = getattr(self, "_pending_rekey", None)
@@ -723,9 +811,13 @@ class Spark1(http_client.HttpClient):
             return None
         url = f"{self.base_url}/api/v1/scans/{report_uuid}/rekey"
         try:
-            r = self._post_request(url, json={"encrypted_key": raw_key_b64})
+            body = self._key_payload(raw_key_b64)
+            r = self._send_key(lambda: self._post_request(url, json=body))
             if r and 200 <= r.status_code < 300:
                 return r.json().get("key_version")
+            if r is not None and getattr(r, "sent_before", False) and r.status_code == 409 \
+                    and isinstance(self.last_key_version, int):
+                return self.last_key_version + 1   # a live key: the first try was stored
             logging.warning("rekey: failed status=%s report_uuid=%s",
                             r.status_code if r else "N/A", report_uuid)
         except Exception as ex:
@@ -754,7 +846,10 @@ class Spark1(http_client.HttpClient):
         The one-time key decrypts a private copy of the report that is used only
         to read credentials. The returned report (which is uploaded to the
         backend) never contains plaintext: findings that weren't tested keep
-        their original ciphertext, tested findings drop sensitive_secret.
+        their original ciphertext, and the secrets to keep are encrypted again under a
+        new one-time key.
+
+        When the backend is validating again only some findings, only those are tested.
         """
         report_uuid = remote_report.get("uuid", "")
         findings = remote_report.get("findings", {})
@@ -786,10 +881,14 @@ class Spark1(http_client.HttpClient):
             return value if value and value != original_ciphertext.get(finding_id) else None
 
         cred = None
+        again = {fid for fid, f in findings.items() if isinstance(f, dict) and _validation(f).get("validating")}
         for finding_id, finding in findings.items():
             req_validator = finding.get("ai_report", {}).get("request_validator")
             if not req_validator:
                 continue
+            if again and finding_id not in again and not finding["ai_report"].get("response_validator"):
+                continue   # not part of this validation
+
 
             is_testable = req_validator.get("testable", False)
             if is_testable:
@@ -814,7 +913,7 @@ class Spark1(http_client.HttpClient):
                     if not _secret_still_needed(finding):
                         finding.pop("sensitive_secret", None)
                     continue
-                if finding_id in original_ciphertext and not plaintext(finding_id):
+                if (finding_id in original_ciphertext or finding_id in again) and not plaintext(finding_id):
                     # Key consumed/expired/mismatched: never send ciphertext (or the
                     # masked secret) as if it were the credential.
                     self.last_validation["skipped_no_key"] += 1
@@ -868,6 +967,7 @@ class Spark1(http_client.HttpClient):
             for fid in still_needed:
                 findings[fid]["sensitive_secret"] = encrypted["findings"][fid]["sensitive_secret"]
             self._pending_rekey = (report_uuid, base64.b64encode(raw_key).decode())
+            self._rekeyed_findings = sorted(still_needed)
             self.last_validation["reencrypted"] = len(still_needed)
             del raw_key, encrypted, subset
         if key or still_needed:

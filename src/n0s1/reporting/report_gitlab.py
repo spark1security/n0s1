@@ -6,6 +6,11 @@ import os
 import sys
 from datetime import datetime, timezone
 
+try:
+    import safe_files
+except:
+    import n0s1.safe_files as safe_files
+
 
 class GitlabDASTReport:
     def __init__(self, n0s1_data=None):
@@ -162,8 +167,7 @@ class GitlabDASTReport:
                 logging.info(str(e))
 
     def write_report(self, file="gl-dast-report.json") -> None:
-        with open(file, "w") as f:
-            f.write(json.dumps(self.report))
+        safe_files.write_text(file, json.dumps(self.report))
 
 
 def n0s1_report_to_gitlab_report(n0s1_report):

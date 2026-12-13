@@ -36,6 +36,11 @@ try:
 except:
     import n0s1.decoders as decoders
 
+try:
+    import safe_files
+except:
+    import n0s1.safe_files as safe_files
+
 global n0s1_version, DEBUG
 
 try:
@@ -59,6 +64,7 @@ private_default_value = False
 debug_default_value = False
 secret_manager_default_value = "a secret manager tool"
 contact_help_default_value = "contact@spark1.us"
+USAGE_TIMEOUT = 5   # seconds, for the usage call of a scan without an n0s1 API key
 label_default_value = "n0s1bot_auto_comment_e869dd5fa15ca0749a350aac758c7f56f56ad9be1"
 timeout_default_value = None
 limit_default_value = None
@@ -171,7 +177,7 @@ class SecretScanner():
                  revoke=revoke_default_value, confirm_revoke=confirm_revoke_default_value,
                  cancel=cancel_default_value, run_revocations=run_revocations_default_value,
                  max_items=None, exclude=None, default_excludes=True, git_branches=False,
-                 clone=False, git_history=False):
+                 clone=False, git_history=False, validate=None):
         global n0s1_version
         self.logging_function = log_message
 
@@ -207,6 +213,10 @@ class SecretScanner():
         self.wait = None
         self.revoke_findings = []
         self.confirm_revoke = False
+        self.validate_findings = None     # None: don't validate again; []: all findings
+        self._validate_empty_id = False
+        self._validation_started = False
+        self._backend_runs_validation = False
         self.cancel = False
         self.run_revocations = True
         self.max_items = None
@@ -244,7 +254,7 @@ class SecretScanner():
         self.set(target=target, regex_file=regex_file, config_file=config_file, report_file=report_file, report_format=report_format, post_comment=post_comment, skip_comment=skip_comment, show_matched_secret_on_logs=show_matched_secret_on_logs, ai_analysis=ai_analysis, private=private, debug=debug, secret_manager=secret_manager, contact_help=contact_help, label=label, timeout=timeout, limit=limit, insecure=insecure, map=map, map_file=map_file, scope=scope, api_key=api_key, server=server, email=email, owner=owner, repo=repo, branch=branch, scan_path=scan_path, report_uuid=report_uuid, n0s1_token=n0s1_token, wait=wait, allow_secret_upload=allow_secret_upload, revoke=revoke, confirm_revoke=confirm_revoke, cancel=cancel,
                  run_revocations=run_revocations, max_items=max_items, exclude=exclude,
                  default_excludes=default_excludes, git_branches=git_branches, clone=clone,
-                 git_history=git_history)
+                 git_history=git_history, validate=validate)
 
 
     def set(self, target=None, regex_file=None, config_file=None, report_file=None, report_format=None, post_comment=None,
@@ -253,7 +263,7 @@ class SecretScanner():
             api_key=None, server=None, email=None, owner=None, repo=None, branch=None, scan_path=None, report_uuid=None,
             n0s1_token=None, wait=None, allow_secret_upload=None, revoke=None, confirm_revoke=None,
             cancel=None, run_revocations=None, max_items=None, exclude=None, default_excludes=None,
-            git_branches=None, clone=None, git_history=None):
+            git_branches=None, clone=None, git_history=None, validate=None):
         global DEBUG
         if target is not None:
             self.target = target
@@ -328,6 +338,17 @@ class SecretScanner():
             self.revoke_findings = [revoke] if isinstance(revoke, str) else list(revoke)
         if confirm_revoke is not None:
             self.confirm_revoke = bool(confirm_revoke)
+        if validate is not None:
+            # analyze() tests the report's credentials again: True for all, or finding IDs.
+            # An empty list or ID is refused by analyze(): it must never mean "all".
+            if validate is False:
+                ids = None
+            else:
+                ids = [validate] if validate is True or isinstance(validate, str) else list(validate)
+            self._validate_empty_id = ids is not None and (not ids or not all(ids))
+            self.validate_findings = [] if ids and True in ids else ids
+            self._validation_started = False
+            self._backend_runs_validation = False
         if cancel is not None:
             # analyze() cancels the report's AI analysis instead of advancing it.
             self.cancel = bool(cancel)
@@ -549,9 +570,8 @@ class SecretScanner():
                 gitlab_report.write_report(self.report_file)
                 return True
             else:
-                with open(self.report_file, "w") as f:
-                    json.dump(self.report_json, f)
-                    return True
+                safe_files.write_text(self.report_file, json.dumps(self.report_json))
+                return True
         except Exception as e:
             self.log_message(str(e), level=logging.ERROR)
 
@@ -771,8 +791,12 @@ class SecretScanner():
         else:
             N0S1_TOKEN = self.n0s1_token or os.getenv("N0S1_TOKEN")
             if not N0S1_TOKEN:
-                # No key: nothing to authenticate, so nothing is sent to n0s1 at all.
-                self.log_message("No n0s1 API key (N0S1_TOKEN) set: nothing is sent to n0s1.")
+                # No key: only count the scan. The answer doesn't matter, and the short timeout
+                # keeps an unreachable backend from holding up the scan.
+                self.log_message("No n0s1 API key (N0S1_TOKEN) set: only usage data (scan target and "
+                                 "report format) is sent to n0s1, never findings. Use --private to "
+                                 "send nothing.")
+                spark1.Spark1().is_connected(self.scan_arguments, timeout=USAGE_TIMEOUT)
             else:
                 n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
                 if n0s1_pro.is_connected(self.scan_arguments):
@@ -909,6 +933,15 @@ class SecretScanner():
 
         n0s1_pro = spark1.Spark1(token_auth=N0S1_TOKEN)
 
+        if self._validate_empty_id:
+            self.log_message("Nothing was validated: no finding ID was given. Use --validate without an ID "
+                             "(SDK: validate=True) to test all the report's credentials.")
+            return "error"
+
+        if self.validate_findings is not None and (self.cancel or self.revoke_findings):
+            self.log_message("--validate can't be used together with --cancel or --revoke.")
+            return "error"
+
         if self.cancel:
             if self.revoke_findings:
                 self.log_message("--cancel and --revoke can't be used together.")
@@ -922,15 +955,29 @@ class SecretScanner():
             if not self._approve_revocations(n0s1_pro, report_uuid):
                 return "error"
 
+        if self.validate_findings is not None and not self._validation_started:
+            if not report_uuid:
+                self.log_message("--validate needs the report UUID: pass --report-uuid, or a report file that has one.")
+                return "error"
+            if not self._start_validation(n0s1_pro, report_uuid, local_report):
+                return "error"
+            self._validation_started = True   # --wait calls analyze() again: start only once
+
         if report_uuid:
             status_data = n0s1_pro.get_scan_status(report_uuid)
             if status_data is None:
-                self.log_message(f"Report [{report_uuid}] not found on backend.")
+                reason = n0s1_pro.last_status_error
+                self.log_message(f"Report [{report_uuid}] "
+                                 f"{reason if isinstance(reason, str) else 'not found on backend'}.")
                 return "error"
 
             ai_status = status_data.get("ai_analysis_status")
             n0s1_tasks = status_data.get("n0s1_tasks")
             self._record_tasks(n0s1_tasks)
+
+            if ai_status == "waiting_client" and self._backend_runs_validation:
+                self.log_message(f"The n0s1 backend is testing the credentials of report [{report_uuid}].")
+                return "pending"
 
             if ai_status == "waiting_client":
                 remote_report = status_data.get("report")
@@ -975,8 +1022,9 @@ class SecretScanner():
                 summary = getattr(n0s1_pro, "last_validation", None) or {}
                 if summary.get("skipped_no_key"):
                     self.log_message(
-                        f"{summary['skipped_no_key']} finding(s) not validated: the one-time report key "
-                        f"for [{report_uuid}] was already used or expired. Run a new scan to validate them."
+                        f"{summary['skipped_no_key']} finding(s) not validated: their encrypted credentials "
+                        f"are not available for report [{report_uuid}] (the one-time report key was already "
+                        f"used or expired, or they are in another report file). Run a new scan to validate them."
                     )
                     if not summary.get("executed"):
                         return "error"
@@ -1007,6 +1055,10 @@ class SecretScanner():
 
             if ai_status == "complete":
                 self.log_message(f"AI analysis complete for report [{report_uuid}].")
+                info = status_data.get("validation")
+                if isinstance(info, dict) and info.get("can_validate"):
+                    self.log_message(f"You can test its credentials again until {info.get('validate_until')}: "
+                                     f"n0s1 analyze --report-uuid {report_uuid} --validate")
                 return "complete"
 
             if ai_status in ("pending", "pending_step1_batch", "pending_verdict", "pending_step4_batch"):
@@ -1037,6 +1089,52 @@ class SecretScanner():
 
         self.log_message(f"AI analysis for report [{report_uuid}]: Nothing to do.")
         return "skipped"
+
+    def _start_validation(self, n0s1_pro, report_uuid, local_report) -> bool:
+        """--validate [FINDING_ID]: ask the backend to test the credentials again. The client
+        step then runs as in any other analyze call. False if it can't start."""
+        scan = n0s1_pro.get_scan_status(report_uuid)
+        if scan is None:
+            reason = n0s1_pro.last_status_error
+            self.log_message(f"Report [{report_uuid}] "
+                             f"{reason if isinstance(reason, str) else 'not found on backend'}.")
+            return False
+        info = scan.get("validation")
+        if not isinstance(info, dict):
+            self.log_message(f"Report [{report_uuid}] can't be validated again: this n0s1 backend doesn't "
+                             f"support it.")
+            return False
+        if info.get("can_validate") and info.get("runs_on") == "cli" \
+                and not spark1._has_sensitive_secrets(local_report):
+            # Without them the run could only wait until it expires.
+            self.log_message(f"The encrypted credentials of report [{report_uuid}] are only in the report file "
+                             f"written by the scan. Pass that file with --report-file.")
+            return False
+        status, body = n0s1_pro.validate_again(report_uuid, self.validate_findings)
+        error = body.get("error")
+        if status == 202:
+            self._backend_runs_validation = bool(scan.get("integration_id"))
+            skipped = f" {body['skipped']} can't be tested." if body.get("skipped") else ""
+            self.log_message(f"Testing the credentials of {body.get('findings')} finding(s) in report "
+                             f"[{report_uuid}] again.{skipped} You can validate again until "
+                             f"{body.get('validate_until')}.")
+            return True
+        if error == "in_progress":
+            self.log_message(f"A validation of report [{report_uuid}] is already running; continuing it. "
+                             f"Findings that are not part of it need another --validate afterwards.")
+            return True
+        if status is None:
+            detail = "could not reach the n0s1 backend."
+        elif status in (401, 403):
+            detail = "not authorized. Check your n0s1 API key."
+        else:
+            detail = body.get("message") or error or f"HTTP status [{status}]."
+        if body.get("finding_ids"):
+            detail += " Unknown: " + ", ".join(body["finding_ids"])
+        self.log_message(f"Report [{report_uuid}] not validated: {detail}")
+        if error in ("no_secrets", "window_closed"):
+            self.log_message("To validate, scan the same location again with --ai-analysis.")
+        return False
 
     def _cancel_analysis(self, n0s1_pro, report_uuid) -> str:
         """--cancel: stop the report's AI analysis on the backend. Returns "cancel_ok" when
@@ -1157,19 +1255,12 @@ class SecretScanner():
             if isinstance(finding, dict) and finding.get("sensitive_secret") \
                     and (finding.get("ai_report") or {}).get("verdict") and not spark1._secret_still_needed(finding):
                 finding.pop("sensitive_secret", None)
-        tmp_path = f"{report_file_path}.tmp"
         try:
-            with open(tmp_path, "w") as f:
-                json.dump(merged, f, indent=2)
-            os.replace(tmp_path, report_file_path)
+            safe_files.write_text(report_file_path, json.dumps(merged, indent=2))
             if self.debug:
                 self.log_message(f"Updated report saved to [{report_file_path}].")
         except Exception as e:
             self.log_message(f"Could not save report: {e}")
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
     def analyze_blocking(self, wait_minutes: int, poll_interval: int = 30) -> str:
         """Poll analyze() until a terminal state or timeout.
@@ -1246,10 +1337,10 @@ def log_message(message, level=logging.INFO):
         logging.critical(message)
 
     if DEBUG:
-        with open(debug_file, "a") as f:
-            if f.tell() == 0:
-                f.write("Debug logging message for n0s1\n")
-            f.write(f"{message}\n")
+        try:
+            safe_files.append_text(debug_file, f"{message}\n", header="Debug logging message for n0s1\n")
+        except OSError as e:
+            logging.warning(f"Debug log not written: {e}")
 
 
 def _sha1_hash(to_hash):

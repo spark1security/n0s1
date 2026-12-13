@@ -113,7 +113,7 @@ scanner.SecretScanner(
     skip_comment=False,        # bool: skip scanning ticket/issue comments
     show_matched_secret_on_logs=False,  # bool: log the actual secret and add it to the report
     ai_analysis=False,         # bool: queue async AI credential validation after upload
-    private=False,             # bool: disable backend interaction
+    private=False,             # bool: send nothing to the n0s1 backend, not even usage data
     debug=False,               # bool: verbose debug logging
     insecure=False,            # bool: skip SSL certificate verification
 
@@ -136,6 +136,10 @@ scanner.SecretScanner(
     n0s1_token=None,           # str: n0s1 API key; overrides N0S1_TOKEN env var
     wait=None,                 # int: minutes to block waiting for AI analysis (with ai_analysis=True)
     allow_secret_upload=False, # bool: upload encrypted secrets to the n0s1 backend (default: False)
+    validate=None,             # bool | str | list[str]: analyze() tests the credentials again (True = all, or finding IDs)
+    revoke=None,               # str | list[str]: finding IDs whose live credential analyze() revokes (permanent)
+    confirm_revoke=False,      # bool: required with `revoke`; without it nothing is approved
+    cancel=False,              # bool: analyze() cancels the report's AI analysis
 )
 ```
 
@@ -273,7 +277,7 @@ n0s1 local_scan --path ./src --regex-file ./custom.yaml
 | `--skip-comment`                | `skip_comment`                | boolean flag (no value) |
 | `--show-matched-secret-on-logs` | `show_matched_secret_on_logs` | boolean flag |
 | `--ai-analysis`                 | `ai_analysis`                 | boolean flag |
-| `--private`                     | `private`                     | boolean flag |
+| `--private`                     | `private`                     | boolean flag; sends nothing to the n0s1 backend, not even usage data |
 | `--debug`                       | `debug`                       | boolean flag |
 | `--insecure`                    | `insecure`                    | boolean flag |
 | `--secret-manager`              | `secret_manager`              | |
@@ -288,6 +292,10 @@ n0s1 local_scan --path ./src --regex-file ./custom.yaml
 | `--report-uuid`                 | `report_uuid`                 | global; assigns UUID to scan report; also identifies report for `analyze` |
 | `--wait`                        | `wait`                        | int (minutes); blocks until AI analysis completes |
 | `--allow-secret-upload`         | `allow_secret_upload`         | boolean flag; uploads encrypted secrets to backend |
+| `--validate [ID]`               | `validate`                    | `analyze` only; tests all credentials again, or only this finding (repeatable) |
+| `--revoke ID`                   | `revoke`                      | `analyze` only; repeatable; permanent. Needs `--confirm-revoke` |
+| `--confirm-revoke`              | `confirm_revoke`              | boolean flag |
+| `--cancel`                      | `cancel`                      | `analyze` only; boolean flag |
 
 ---
 
@@ -507,7 +515,7 @@ analyzer = scanner.SecretScanner(
 analyzer.analyze()
 ```
 
-The `analyze()` call is idempotent — the state machine advances exactly one step per call:
+Without `validate`, `revoke` or `cancel`, the `analyze()` call is idempotent — the state machine advances exactly one step per call:
 - `pending` → waits (backend generating request templates)
 - `waiting_client` → executes HTTP validators, re-uploads, exits
 - `pending_verdict` / `pending_step4_batch` → waits (backend computing verdicts)
@@ -515,6 +523,22 @@ The `analyze()` call is idempotent — the state machine advances exactly one st
 - `failed` → logs failure
 - `cancelled` / `expired` → logs that the analysis stopped; run a new scan to validate
 - `skipped` → the report was uploaded without AI analysis; nothing to advance
+
+**Validate again**, e.g. to check that a rotated credential no longer works:
+
+```bash
+n0s1 analyze --report-uuid <uuid> --report-file report.json --validate --wait               # all
+n0s1 analyze --report-uuid <uuid> --report-file report.json --validate <finding-id> --wait  # one
+```
+
+- Possible until 7 days after the scan or its last validation, and 30 days after the scan at most. After that, run a new scan with `--ai-analysis`.
+- The credentials are tested live against the provider, so do it only when the user asks for it.
+- Pass the report file of the scan: unless it used `--allow-secret-upload`, the encrypted secrets are only there.
+- To follow a validation that is running, call `analyze` **without** `--validate`: with it, a finished report is tested once more.
+- `--validate` can't be combined with `--revoke` or `--cancel`.
+- An empty finding ID (`--validate ""`, or `validate=[]` in the SDK) is an error and tests nothing.
+
+**Revoke** (`--revoke <finding-id> --confirm-revoke`) is permanent: never do it unless the user explicitly asks to revoke that credential.
 
 ### 6. Parallel scanning using map files
 
@@ -544,6 +568,7 @@ The SDK does not read env vars automatically for platform credentials. Load them
 | Variable | Used for |
 |---|---|
 | `N0S1_TOKEN` | n0s1 API key — Professional mode uploads and AI analysis |
+| `N0S1_SERVER` | n0s1 backend URL (default `https://n0s1.spark1.us`); the API key must come from that backend |
 | `JIRA_TOKEN` | Jira / Confluence API key |
 | `JIRA_SERVER` | Jira / Confluence server URL |
 | `JIRA_EMAIL` | Jira / Confluence user email |
@@ -651,7 +676,7 @@ Tools read credentials from environment variables by default. Passing `api_key` 
 | `scan_zendesk` | `workspace_url` | Scan a Zendesk workspace for leaked secrets |
 | `get_scan_status` | `report_uuid` | Check the status of a scan (includes `ai_analysis_status`). For a completed scan or one this process didn't start, asks the backend when `n0s1_token` / `N0S1_TOKEN` is set |
 | `get_scan_findings` | `report_uuid` | Retrieve paginated findings for a completed scan |
-| `analyze_report` | `report_uuid` | Submit or advance async AI analysis for an uploaded report |
+| `analyze_report` | `report_uuid` | Submit or advance async AI analysis for an uploaded report. Can't validate again or revoke: use the CLI, the SDK or the dashboard |
 
 ### Common optional parameters (all `scan_*` tools)
 
@@ -663,6 +688,7 @@ Tools read credentials from environment variables by default. Passing `api_key` 
 | `api_key` | str | — | Override the env-var credential |
 | `ai_analysis` | bool | `false` | Queue async AI credential validation after upload (requires `n0s1_token`) |
 | `n0s1_token` | str | — | n0s1 API key; overrides `N0S1_TOKEN` env var |
+| `private` | bool | `false` | Send nothing to the n0s1 backend: no usage data, report upload or AI analysis, even with an API key. Not available over HTTP |
 | `allow_secret_upload` | bool | `false` | Upload encrypted secrets to the n0s1 backend. When `false`, credentials stay local and are injected during the `waiting_client` step |
 | `wait_minutes` | int | — | Block until AI analysis completes or this many minutes elapse (used with `ai_analysis=true`) |
 

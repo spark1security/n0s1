@@ -9,6 +9,11 @@ try:
 except:
     import n0s1.scanner as scanner
 
+try:
+    import safe_files
+except:
+    import n0s1.safe_files as safe_files
+
 
 def init_argparse() -> argparse.ArgumentParser:
     """Adds arguements that can be called from the command line
@@ -199,6 +204,17 @@ def init_argparse() -> argparse.ArgumentParser:
             "Exits 0 on success, 1 on error/timeout or if the analysis was cancelled or expired, "
             "2 if still pending."
         ),
+    )
+    parent_parser.add_argument(
+        "--validate",
+        dest="validate",
+        action="append",
+        nargs="?",
+        const=True,
+        metavar="FINDING_ID",
+        help="With the analyze command: test the report's credentials again, to see which ones still work. "
+             "Give a finding ID to test only that one (repeatable). Works for scans that ran with "
+             "--ai-analysis, for a limited time after the scan or the last validation.",
     )
     parent_parser.add_argument(
         "--revoke",
@@ -531,6 +547,7 @@ def main():
     secret_scanner.set(wait=getattr(args, "wait", None))
     secret_scanner.set(revoke=getattr(args, "revoke", None) or [],
                        confirm_revoke=bool(getattr(args, "confirm_revoke", False)))
+    secret_scanner.set(validate=getattr(args, "validate", None))
     secret_scanner.set(cancel=bool(getattr(args, "cancel", False)))
     secret_scanner.set(allow_secret_upload=getattr(args, "allow_secret_upload", False))
     secret_scanner.set(report_uuid=getattr(args, "report_uuid", None))
@@ -681,9 +698,8 @@ def main():
         map_file_path = args.map_file
         if not map_file_path:
             map_file_path = "n0s1_map.json"
-        with open(map_file_path, "w") as f:
-            json.dump(map_data, f)
-            scanner.log_message(f"Scan scope saved to map file: {map_file_path}")
+        safe_files.write_text(map_file_path, json.dumps(map_data))
+        scanner.log_message(f"Scan scope saved to map file: {map_file_path}")
         return True
 
     try:
