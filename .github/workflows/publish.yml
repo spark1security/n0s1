@@ -27,3 +27,32 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    # The GitHub release, with the tag's CHANGELOG.md section as its notes. Never blocks the
+    # Docker image: "Publish to Docker Registry" needs this whole workflow to succeed.
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists: left as it is."
+            exit 0
+          fi
+          awk -v h="## [$TAG]" 'index($0, h) == 1 {f = 1; next} /^## \[/ {f = 0} f' CHANGELOG.md > notes.md
+          if grep -q '[^[:space:]]' notes.md; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+          else
+            echo "::warning::CHANGELOG.md has no section for $TAG: release notes generated from the pull requests."
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
