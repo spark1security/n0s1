@@ -570,6 +570,7 @@ You can do this as many times as you want, also for credentials revoked through 
 
 - ⚠️ As with `--ai-analysis`, the credentials are tested live.
 - Without `--wait`, run `analyze` again **without** `--validate` until the status is `complete`. With `--validate`, a finished report is tested once more.
+- An empty finding ID is an error and tests nothing, for example `--validate "$ID"` when `ID` isn't set. To test every credential, use `--validate` without a value.
 - Unless the scan used `--allow-secret-upload`, the encrypted secrets are only in the report file: pass the same `--report-file`.
 - The secret tested is the one found by the scan. To look for new secrets, or when the time is over, run a new scan with `--ai-analysis`.
 - From Python: `SecretScanner(report_uuid=..., validate=True)`, or a list of finding IDs, then `analyze()` or `analyze_blocking(minutes)`.

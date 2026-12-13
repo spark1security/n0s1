@@ -536,6 +536,7 @@ n0s1 analyze --report-uuid <uuid> --report-file report.json --validate <finding-
 - Pass the report file of the scan: unless it used `--allow-secret-upload`, the encrypted secrets are only there.
 - To follow a validation that is running, call `analyze` **without** `--validate`: with it, a finished report is tested once more.
 - `--validate` can't be combined with `--revoke` or `--cancel`.
+- An empty finding ID (`--validate ""`, or `validate=[]` in the SDK) is an error and tests nothing.
 
 **Revoke** (`--revoke <finding-id> --confirm-revoke`) is permanent: never do it unless the user explicitly asks to revoke that credential.
 
