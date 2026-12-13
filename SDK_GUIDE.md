@@ -116,7 +116,7 @@ scanner.SecretScanner(
     skip_comment=False,             # Skip scanning comments
     show_matched_secret_on_logs=False,  # Show actual secrets in reports and logs
     ai_analysis=False,              # Enable AI secret leak analysis
-    private=False,                  # Enable private mode
+    private=False,                  # True: send nothing to the n0s1 backend, not even usage data
     debug=False,                    # Enable debug mode
     
     # Customization
@@ -152,6 +152,7 @@ scanner.SecretScanner(
     allow_secret_upload=False,      # bool: upload encrypted secrets to n0s1 backend (default: False)
     revoke=None,                    # str | list[str]: finding IDs whose live credential analyze() approves revoking
     confirm_revoke=False,           # bool: confirm the revocations in `revoke`; without it only the warning is logged
+    validate=None,                  # bool | str | list[str]: analyze() tests the credentials again: True = all, or only these finding IDs
     cancel=False,                   # bool: analyze() cancels the report's AI analysis instead of advancing it
     run_revocations=True,           # bool: False = analyze() never sends an approved revocation (used by MCP)
 )
@@ -247,6 +248,20 @@ Re-call on any pending status until `"complete"` is returned.
 
 Every call rewrites `report_file` (atomically) with the backend's current view: `n0s1_tasks` for the report and `ai_report`, `leak_status` and `leak_reason` for each finding. Data that exists only locally is kept and plaintext secrets are never written. When `report_file` exists it is loaded even if `report_uuid` is also given (and ignored if its `uuid` belongs to another report). Without `allow_secret_upload` the encrypted secrets live only in that file, so pass both `report_uuid` and `report_file`.
 
+**Validating credentials again.** After you rotate or revoke a credential, test it again to check that the leaked one no longer works. `validate=True` tests every credential in the report; a finding ID or a list of them tests only those, and the others keep their verdict.
+
+```python
+analyzer = scanner.SecretScanner(
+    report_uuid="abc-123",
+    report_file="n0s1_report.json",
+    n0s1_token=os.getenv("N0S1_TOKEN"),
+)
+analyzer.set(validate=["<finding-id>"])  # or validate=True
+status = analyzer.analyze_blocking(wait_minutes=30)
+```
+
+You can do this as many times as you want, until 7 days after the scan or its last validation (30 days after the scan at most). `analyze()` returns `"error"` if the credentials can't be tested again. If you don't use `analyze_blocking()`, keep calling `analyze()` on the same object, or on a new one **without** `validate`, until it returns `"complete"`: a new object with `validate` tests a finished report once more. `validate` can't be combined with `revoke` or `cancel`, and needs an n0s1 backend that supports it.
+
 **Revoking a live credential.** When the analysis finds a credential that still works and its rule supports revocation, approve it by finding ID. Revocation is permanent. Without `confirm_revoke=True`, `analyze()` only logs the warning, approves nothing and returns `"error"`.
 
 ```python
@@ -259,7 +274,7 @@ analyzer.set(revoke=["<finding-id>"], confirm_revoke=True)
 status = analyzer.analyze()  # approves, then runs the revocation on this or the next call
 ```
 
-**Cancelling the AI analysis.** With `cancel=True`, `analyze()` stops the report's AI analysis on the backend and does nothing else: it returns `"cancel_ok"`, or `"error"` if the backend refused (for example, the analysis already finished, or a revocation is queued or running). Verdicts computed before the cancel are kept; the credentials the backend stored for the report are deleted. `cancel` can't be combined with `revoke`.
+**Cancelling the AI analysis.** With `cancel=True`, `analyze()` stops the report's AI analysis on the backend and does nothing else: it returns `"cancel_ok"`, or `"error"` if the backend refused (for example, the analysis already finished, or a revocation is queued or running). Verdicts computed before the cancel are kept; the credentials the backend stored for the report are deleted. `cancel` can't be combined with `revoke` or `validate`.
 
 ```python
 analyzer.set(cancel=True)
@@ -1118,7 +1133,7 @@ The `scan()` method returns a dictionary with the following structure:
 | `skip_comment`                | bool | False | Skip comment scanning            |
 | `show_matched_secret_on_logs` | bool | False | Show secrets in reports and logs |
 | `ai_analysis`                 | bool | False | AI secret leak analysis          |
-| `private`                     | bool | False | Private mode                     |
+| `private`                     | bool | False | Send nothing to the n0s1 backend: no usage data, report upload or AI analysis, even with an API key. Without an API key, a scan otherwise sends its scan target and report format, never findings |
 | `debug`                       | bool | False | Debug mode                       |
 | `secret_manager`              | str | None | Suggested secret manager         |
 | `contact_help`                | str | None | Help contact                     |
@@ -1135,6 +1150,7 @@ The `scan()` method returns a dictionary with the following structure:
 | `allow_secret_upload`         | bool | False | Upload encrypted secrets to the n0s1 backend during AI analysis |
 | `revoke`                      | str \| list[str] | None | Finding IDs whose live credential `analyze()` approves revoking (permanent) |
 | `confirm_revoke`              | bool | False | Confirm the revocations in `revoke`; without it only the warning is logged |
+| `validate`                    | bool \| str \| list[str] | None | `analyze()` tests the report's credentials again: `True` for all, or only these finding IDs |
 | `cancel`                      | bool | False | `analyze()` cancels the report's AI analysis instead of advancing it |
 | `max_items`                   | int | None | Stop after this many items (tickets, pages, messages, files) on any platform. Unlike `limit` (the page size of each request), it caps the scan itself |
 | `exclude`                     | list[str] | None | `local_scan`: file or folder names to skip, on top of the default excludes |
