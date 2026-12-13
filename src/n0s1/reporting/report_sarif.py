@@ -5,6 +5,11 @@ import logging
 import os
 import sys
 
+try:
+    import safe_files
+except:
+    import n0s1.safe_files as safe_files
+
 
 def _n0s1_rule_2_sarif_rule(n0s1_data):
     sarif_rules = []
@@ -145,9 +150,8 @@ class SarifReport:
         else:
             result = self.report
 
-        with open(file, "w") as f:
-            f.write(json.dumps(result))
-            logging.info(f"Secret scanner report saved to: [{file}].")
+        safe_files.write_text(file, json.dumps(result))
+        logging.info(f"Secret scanner report saved to: [{file}].")
 
 
 def n0s1_report_to_sarif_report(n0s1_report):

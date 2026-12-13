@@ -62,6 +62,7 @@ These options work with all scan commands and should be specified **before** the
 - Specify where to save the scan results
 - With the `analyze` command, the same file is rewritten on every call with the backend's latest view of the analysis (see [`analyze` command reference](#analyze-command-reference))
 - Example: `--report-file ./scan-results.json`
+- If the file is a symbolic link, the link is replaced by the report; the file it points to isn't changed.
 
 **`--report-format <format>`**
 - Choose output format: `n0s1`, `SARIF`, or `gitlab`
@@ -810,7 +811,7 @@ Use `--scope project` instead of `--scope user` to limit the server to the curre
 | `scan_linear` | Scan Linear issues for leaked secrets |
 | `scan_asana` | Scan Asana tasks for leaked secrets |
 | `scan_wrike` | Scan Wrike tasks for leaked secrets |
-| `scan_local` | Scan a local filesystem path for leaked secrets. Sends nothing without `N0S1_TOKEN`; with it, the redacted report is uploaded to the n0s1 backend. No AI analysis: use `n0s1 local_scan --ai-analysis` |
+| `scan_local` | Scan a local filesystem path for leaked secrets. Without `N0S1_TOKEN`, only usage data is sent (scan target and report format, never findings), and nothing with `private`. With `N0S1_TOKEN`, the redacted report is uploaded to the n0s1 backend. No AI analysis: use `n0s1 local_scan --ai-analysis` |
 | `get_scan_status` | Return the current status of a scan, including `ai_analysis_status`. For a completed scan or one the server didn't start, asks the n0s1 backend when an API key is set (`n0s1_api_key` or `N0S1_TOKEN`) |
 | `get_scan_findings` | Return a paginated list of findings for a completed scan |
 | `analyze_report` | Submit or advance async AI analysis for a previously uploaded report |

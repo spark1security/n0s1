@@ -36,6 +36,11 @@ try:
 except:
     import n0s1.decoders as decoders
 
+try:
+    import safe_files
+except:
+    import n0s1.safe_files as safe_files
+
 global n0s1_version, DEBUG
 
 try:
@@ -565,9 +570,8 @@ class SecretScanner():
                 gitlab_report.write_report(self.report_file)
                 return True
             else:
-                with open(self.report_file, "w") as f:
-                    json.dump(self.report_json, f)
-                    return True
+                safe_files.write_text(self.report_file, json.dumps(self.report_json))
+                return True
         except Exception as e:
             self.log_message(str(e), level=logging.ERROR)
 
@@ -1251,19 +1255,12 @@ class SecretScanner():
             if isinstance(finding, dict) and finding.get("sensitive_secret") \
                     and (finding.get("ai_report") or {}).get("verdict") and not spark1._secret_still_needed(finding):
                 finding.pop("sensitive_secret", None)
-        tmp_path = f"{report_file_path}.tmp"
         try:
-            with open(tmp_path, "w") as f:
-                json.dump(merged, f, indent=2)
-            os.replace(tmp_path, report_file_path)
+            safe_files.write_text(report_file_path, json.dumps(merged, indent=2))
             if self.debug:
                 self.log_message(f"Updated report saved to [{report_file_path}].")
         except Exception as e:
             self.log_message(f"Could not save report: {e}")
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
     def analyze_blocking(self, wait_minutes: int, poll_interval: int = 30) -> str:
         """Poll analyze() until a terminal state or timeout.
@@ -1340,10 +1337,10 @@ def log_message(message, level=logging.INFO):
         logging.critical(message)
 
     if DEBUG:
-        with open(debug_file, "a") as f:
-            if f.tell() == 0:
-                f.write("Debug logging message for n0s1\n")
-            f.write(f"{message}\n")
+        try:
+            safe_files.append_text(debug_file, f"{message}\n", header="Debug logging message for n0s1\n")
+        except OSError as e:
+            logging.warning(f"Debug log not written: {e}")
 
 
 def _sha1_hash(to_hash):

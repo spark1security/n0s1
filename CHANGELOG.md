@@ -24,6 +24,14 @@ All notable changes to n0s1 will be documented here.
 - MCP: `private` on every scan tool sends nothing to the n0s1 backend, like `--private`.
 - `N0S1_SERVER` environment variable: use another n0s1 backend, e.g. a local one in development.
 
+### Security
+- A symbolic link in the scanned folder, named like a file n0s1 writes (by default
+  `n0s1_report.json`), could make a scan run from that folder overwrite another of your files with
+  the report. A repository could bring such a link. Reports and the map file now replace the link
+  instead of following it, and the `--debug` log isn't written through a link. If your report file
+  is a link on purpose, it becomes a regular file. Thanks to
+  [@kta1kri](https://github.com/kta1kri) for reporting this issue.
+
 ### Fixed
 - A report's new encryption key is sent again after a network or server error. One failed request
   used to lose the report's secrets.
